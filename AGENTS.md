@@ -25,7 +25,8 @@ Python 3.13 · 표준 라이브러리만 · Terraform · AWS Lambda · EventBrid
 | `src/handler.py` | 한 주기를 조립한다. 환경변수를 `Config` 로 읽고 아래 둘을 차례로 부른다 |
 | `src/canary.py` | `traceparent` 생성 · `tracestate: monimon=canary` · 쇼핑몰 주문 호출 · 신선도 조회 |
 | `src/notify.py` | Slack 웹훅 · Healthchecks.io 핑 |
-| `tests/` | pytest 4건. 네트워크를 타지 않는다 |
+| `tests/` | pytest. 바깥 네트워크(AWS · 쇼핑몰 · Slack)를 타지 않는다 |
+| `scripts/run-local.sh` | 로컬 전용. 1분마다 한 주기를 부른다 — 운영에서 EventBridge 가 하는 일 |
 | `infra/` | Terraform — Lambda · EventBridge Scheduler · IAM · 로그 그룹. 기본값 없음 |
 | `.github/workflows/` | `ci`(pytest + `terraform fmt` · `validate`) · `deploy`(main 의 `src/` 변경 → zip 교체) · 라벨 · Slack |
 
@@ -73,6 +74,7 @@ CI 는 **test**(pytest) 와 **terraform**(`fmt -check` · `init -backend=false` 
 - **`#28`** Slack 문구 · Ingester 항목 · 두 주기 연속 규칙 — ① 보이는 시각(감지 · 복구 · 카나리 마지막 신호)만 한국 시각 `2026-10-29 21:33:00 KST`(초까지, API server 의 나노초는 버린다). 저장 · 걸린 시간 계산은 UTC 그대로 ② 줄마다 머리말 `[monimo-watchdog]` ③ 에러 단어를 한글 + 영어로 : `관리 포트 접속 못 함 (unreachable)` · `5초 안에 응답 없음 (timeout, 5003ms)` · `응답 없음 (TimeoutError)` · `접속 못 함 (ConnectionError)`. 모르는 예외 이름은 영어 그대로. `urlopen` 이 접속 실패를 `URLError` 로 싸서 던지므로 벗겨서 안의 이름으로 본다 ④ 자기 점검 조회가 실패한 줄에 그 주기에 확인 못 한 항목(`SELF_CHECK_ITEMS`) ⑤ 자기 점검 `ingester`(backend `#290` · ADR `#75` · `#77`) : `unreachable` 접속 못 함 · `stale` 랙을 N초째 못 잼 · error 없음 토픽이 N초째 밀림, M건. 기준값은 응답의 `max_sec` · `refresh_max_sec` 그대로. 응답에 없으면 건너뛴다 ⑥ **두 주기 연속 규칙** : 한 번 접속에 실패한 것(주문 · 신선도 조회 · 자기 점검 조회, Detector · Collector · Notifier · Ingester 의 `unreachable`)은 처음엔 상태의 `pending` 에만 두고, 다음 주기도 같으면 처음 본 시각으로 `[PROBLEM]`, 그 사이 정상이 되면 `[RECOVERED]` 없이 지운다. 조회 실패로 그 항목을 못 본 주기가 끼면 연속이 아니라 대기를 새로 시작한다. 배포 · 재시작의 몇 초 공백에 우연히 물어 울리는 것을 막는다(backend `AGENTS.md` §6). 게이지 기준 넘김 · Ingester `stale` · 밀림 · PG · 발송 큐의 timeout · 예외 · 카나리 끊김은 이미 오래 이어진 것이거나 배포 탓이 아니라 바로 보낸다. 대가로 진짜 죽은 것도 접속 실패면 한 주기(약 1분) 늦게 온다. `pending` 칸이 없는 `#26` 상태도 그대로 읽고, 기억을 못 읽거나 못 쓰면 대기 없이 바로 보낸다(대기를 써 두지 못하면 두 번째를 알아볼 수 없어 영영 조용해진다)
 - 2026-12-08 PR 라벨 워크플로 트리거를 `pull_request_target` → `pull_request` 로 바꿨다 (`#28` 에 함께). GitHub 가 2026-12-02 부터 공개 레포의 `pull_request_target` 을 기본으로 막아 `#30` 의 라벨 작업이 `startup_failure` 로 시작도 못 했다(backend 도 12/3 부터 같다). 비밀값 없이 `GITHUB_TOKEN` 만 쓰므로 `pull_request` 로 된다. 포크 PR 은 토큰이 읽기 전용이라 라벨이 안 붙는다
 - **`#29`** 로컬 실행은 운영 신호와 구분한다 — Lambda 밖(`AWS_LAMBDA_FUNCTION_NAME` 없음)이면 Slack 머리말 뒤에 `[TEST]`, 핑은 `PING_URL` 대신 `TEST_PING_URL`(Healthchecks 테스트용 체크 `monimo-watchdog-test`, 비면 안 보냄). 설정값으로 가르지 않는다 : 빠뜨리면 로컬 글이 운영 경보처럼, 또는 운영 경보가 테스트처럼 보인다. 계기는 `#28` 을 실제 `#watchdog-alert` 로 확인하려다 로컬 글이 운영 경보와 똑같이 생긴 것 · 로컬 `.env` 의 운영 핑 주소가 Dead Man's Switch 를 속일 수 있는 것.
+- **`#33`** `scripts/run-local.sh` — 로컬에는 1분마다 깨워 줄 것이 없어 `.env` 를 읽고 Lambda 와 같은 진입(`run(Config.from_env(), store=state.from_env())`)으로 한 주기씩 부른다. 간격은 직전 주기 시작에서 60초(길면 남은 시간만 쉰다), `--once` 는 한 번. Ctrl+C 로 멈출 때 `TEST_PING_URL` 을 쓰고 있었으면 테스트 체크를 Pause 하라고 안내한다(안 하면 몇 분 뒤 DOWN). Docker · compose 에는 넣지 않았다 : 운영은 zip 이고 Watchdog 은 스택 바깥에 둔다(ADR `#01` · `#13`)
 
 ## 6. 지금 막혀 있는 것
 

@@ -14,7 +14,8 @@ Watchdog: 우리 스택 바깥에서 카나리 데이터로 파이프라인이 �
 | `src/report.py` | 판정 항목(이름 · 심각도 · 뜻)과 Slack 문구 |
 | `src/state.py` | 지난 주기 결과를 기억하는 자리 — DynamoDB(운영) · 파일(로컬) · 메모리(테스트) |
 | `src/notify.py` | Slack 웹훅 · Healthchecks.io 핑 |
-| `tests/` | pytest. 네트워크를 타지 않는다 |
+| `tests/` | pytest. 바깥 네트워크(AWS · 쇼핑몰 · Slack)를 타지 않는다 |
+| `scripts/run-local.sh` | 로컬 전용. 1분마다 한 주기를 부른다 — 운영에서 EventBridge 가 하는 일 (#33) |
 | `infra/` | Terraform: Lambda · EventBridge Scheduler · IAM · 로그 그룹 |
 
 표준 라이브러리만 쓴다. `src/` 내용물을 zip 으로 묶어 올리는 것이 배포의 전부다.
@@ -46,8 +47,7 @@ pip install -r requirements-dev.txt
 pytest                                  # 네트워크 없이
 
 cp .env.example .env                    # 값을 채운 뒤
-set -a && . ./.env && set +a
-PYTHONPATH=src python -c 'import state; from handler import Config, run; print(run(Config.from_env(), store=state.from_env()))'   # store 를 안 넘기면 STATE_FILE 을 무시해 매 주기 같은 문제를 다시 알린다
+./scripts/run-local.sh                  # 1분마다 한 주기, 줄마다 결과. Ctrl+C 로 멈춘다 (--once 는 한 번만)
 ```
 
 로컬(Lambda 밖)에서 돌면 운영 신호를 건드리지 않는다 (#29). Slack 은 머리말 뒤에 `[TEST]` 가 붙고(`[monimo-watchdog][TEST][PROBLEM][CRITICAL] …`), 핑은 `PING_URL` 이 아니라 `TEST_PING_URL` 로 간다(없으면 안 보낸다). 로컬이 운영 체크로 핑하면 운영 Lambda 가 죽어도 Healthchecks 가 살아 있다고 보기 때문이다. Lambda 인지는 런타임이 늘 넣는 `AWS_LAMBDA_FUNCTION_NAME` 으로 가르므로 설정할 것이 없다.
