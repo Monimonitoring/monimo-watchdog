@@ -9,8 +9,10 @@ Watchdog: 우리 스택 바깥에서 카나리 데이터로 파이프라인이 �
 
 | 폴더 | 하는 일 |
 |---|---|
-| `src/handler.py` | 한 주기를 조립한다. 바깥과는 아래 둘을 통해서만 말한다 |
-| `src/canary.py` | `traceparent` 생성 · 쇼핑몰 주문 호출 · 신선도 조회 |
+| `src/handler.py` | 한 주기를 조립한다. 바깥과는 아래 canary · notify · state 를 통해서만 말한다 |
+| `src/canary.py` | `traceparent` 생성 · 쇼핑몰 주문 호출 · 신선도 조회 · 자기 점검 조회 |
+| `src/report.py` | 판정 항목(이름 · 심각도 · 뜻)과 Slack 문구 |
+| `src/state.py` | 지난 주기 결과를 기억하는 자리 — DynamoDB(운영) · 파일(로컬) · 메모리(테스트) |
 | `src/notify.py` | Slack 웹훅 · Healthchecks.io 핑 |
 | `tests/` | pytest. 네트워크를 타지 않는다 |
 | `infra/` | Terraform: Lambda · EventBridge Scheduler · IAM · 로그 그룹 |
@@ -22,13 +24,15 @@ Watchdog: 우리 스택 바깥에서 카나리 데이터로 파이프라인이 �
 1. `traceparent`(`00-<32hex>-<16hex>-01`) + `tracestate: monimon=canary` 를 붙여 쇼핑몰 주문 API 에 가짜 주문 1건
 2. 바로 `GET /api/v1/internal/canary/freshness?service_name=shop-order` (`X-Internal-Token`)
 3. `fresh` 가 false 면 「카나리 끊김」
-4. `GET /api/v1/internal/self-check` (`X-Internal-Token`, backend #226 · #267) — PG 두드림 · Detector · Collector · Notifier 낡음 게이지 · 발송 큐 적체. `ok` 가 false 인 항목마다 문제 하나
-5. 지난 주기 결과(DynamoDB, 로컬은 파일)와 비교해 **바뀐 항목만** 전용 Slack 웹훅으로. 문제가 생기면 `[PROBLEM][심각도] 이름 — 값 · 뜻 (감지 시각)` 한 번, 풀리면 `[RECOVERED] 이름 — 복구 (감지, 복구, 걸린 시간)` 한 번. 같은 상태가 이어지는 동안은 조용하다 (#26)
+4. `GET /api/v1/internal/self-check` (`X-Internal-Token`, backend #226 · #267 · #290) — PG 두드림 · Detector · Collector · Notifier 낡음 게이지 · 발송 큐 적체 · Ingester 컨슈머 랙. `ok` 가 false 인 항목마다 문제 하나
+5. 지난 주기 결과(DynamoDB, 로컬은 파일)와 비교해 **바뀐 항목만** 전용 Slack 웹훅으로. 문제가 생기면 `[monimo-watchdog][PROBLEM][심각도] 이름 — 값 · 뜻 (감지 시각)` 한 번, 풀리면 `[monimo-watchdog][RECOVERED] 이름 — 복구 (감지, 복구, 걸린 시간)` 한 번. 같은 상태가 이어지는 동안은 조용하다 (#26). 한 번 접속에 실패한 것은 두 주기 이어져야 보낸다 (#28, 아래)
 6. 무엇으로 끝났든 Healthchecks.io 핑
 
-**자기 점검은 카나리와 따로 본다.** 카나리는 "신호가 끝까지 흐르나", 자기 점검은 "PG · Detector · Collector · Notifier 가 멈췄나, 경보가 Slack 으로 나가나" 다. backend #208 ⑥ 실측에서 PG 를 멈추자 Detector · Notifier 가 PG 에 막혀 경보가 0건이었고, probe · 카나리도 PG 를 안 봐서 밖에서 보는 눈이 Watchdog 뿐이었다. Notifier 는 둘로 본다 (backend #267) : 게이지는 "큐 읽기가 멈췄나"(죽음 · PG 막힘), 발송 큐 적체는 "읽는데 안 나가나"(웹훅 틀림 · 5xx · 서킷 OPEN) — 게이지만으로는 뒤의 것을 못 잡는다. 응답에 없는 항목은 건너뛴다. 결과의 `self_check` 는 `OK` · `PROBLEM` · `UNREACHABLE`.
+**자기 점검은 카나리와 따로 본다.** 카나리는 "신호가 끝까지 흐르나", 자기 점검은 "PG · Detector · Collector · Notifier 가 멈췄나, 경보가 Slack 으로 나가나" 다. backend #208 ⑥ 실측에서 PG 를 멈추자 Detector · Notifier 가 PG 에 막혀 경보가 0건이었고, probe · 카나리도 PG 를 안 봐서 밖에서 보는 눈이 Watchdog 뿐이었다. Notifier 는 둘로 본다 (backend #267) : 게이지는 "큐 읽기가 멈췄나"(죽음 · PG 막힘), 발송 큐 적체는 "읽는데 안 나가나"(웹훅 틀림 · 5xx · 서킷 OPEN) — 게이지만으로는 뒤의 것을 못 잡는다. Ingester 는 컨슈머 랙으로 본다 (backend #290 · ADR #75) : `unreachable` 은 관리 포트 접속 실패, `stale` 은 Ingester 가 랙을 못 재는 것, 그 밖은 가장 늦은 토픽이 몇 초째 몇 건 밀렸는지. 기준값은 응답의 `max_sec` · `refresh_max_sec` 을 그대로 적는다. 응답에 없는 항목은 건너뛴다(옛 API server). 결과의 `self_check` 는 `OK` · `PROBLEM` · `UNREACHABLE`.
 
-**기억한다 (#26).** Lambda 는 실행마다 백지라 지난 주기 결과를 DynamoDB 표 하나(항목 하나)에 둔다. 항목 아홉(카나리 주문 실패 · 카나리 끊김 · 신선도 조회 실패 · 자기 점검 조회 실패 · PostgreSQL · Detector · Collector · Notifier · 발송 적체)마다 「열린 문제」를 감지 시각과 함께 기억하고, 이번 주기와 비교해 새로 열린 것은 `[PROBLEM]`, 닫힌 것은 `[RECOVERED]` 로 한 번씩만 알린다. 조회가 터져 상태를 알 수 없었던 항목은 지난 상태를 그대로 둔다(복구로 치지 않는다). 저장소가 없거나 못 읽으면 **기억 없이 돌아 현재 문제를 전부 다시 알린다** — 조용해지는 쪽으로 실패하지 않게. 심각도는 Collector 비율 갱신만 WARNING, 나머지는 CRITICAL.
+**기억한다 (#26).** Lambda 는 실행마다 백지라 지난 주기 결과를 DynamoDB 표 하나(항목 하나)에 둔다. 항목 열(카나리 주문 실패 · 카나리 끊김 · Ingester 적재 밀림 · 신선도 조회 실패 · 자기 점검 조회 실패 · PostgreSQL · Detector · Collector · Notifier · 발송 적체)마다 「열린 문제」를 감지 시각과 함께 기억하고, 이번 주기와 비교해 새로 열린 것은 `[PROBLEM]`, 닫힌 것은 `[RECOVERED]` 로 한 번씩만 알린다. 조회가 터져 상태를 알 수 없었던 항목은 지난 상태를 그대로 둔다(복구로 치지 않는다). 저장소가 없거나 못 읽으면 **기억 없이 돌아 현재 문제를 전부 다시 알린다** — 조용해지는 쪽으로 실패하지 않게. 심각도는 Collector 비율 갱신만 WARNING, 나머지는 CRITICAL. 기억하는 시각은 UTC 그대로이고, Slack 에 보이는 시각(감지 · 복구 · 카나리 마지막 신호)만 한국 시각 `2026-10-29 21:33:00 KST` 로 바꿔 적는다.
+
+**한 번 접속에 실패한 것은 두 주기 이어져야 알린다 (#28).** 배포 · 재시작 때 관리 포트가 몇 초 비고(Ingester 5 ~ 9초), 그때 우연히 물으면 배포만으로 경보가 나기 때문이다. 대상은 카나리 주문 · 신선도 조회 · 자기 점검 조회 실패와 Detector · Collector · Notifier · Ingester 의 `unreachable` 이다. 처음 보면 기억에 「대기」 로만 두고, 다음 주기도 같으면 처음 본 시각으로 `[PROBLEM]`, 그 사이 정상이 되면 `[RECOVERED]` 없이 지운다. API server 를 배포하면 신선도 · 자기 점검이 같이 실패하므로 둘 다 대기로 간다. 게이지 기준 넘김 · Ingester `stale` · 밀림 · PG · 발송 큐의 timeout · 카나리 끊김은 이미 오래 이어진 것이거나 배포 탓이 아니라 바로 보낸다. 대가로 진짜 죽은 것도 접속 실패면 한 주기(약 1분) 늦게 온다. 기억을 못 읽거나 못 쓰면 대기 없이 바로 보낸다 — 대기를 써 두지 못하면 두 번째를 알아볼 수 없어 영영 조용해진다.
 
 **기다리지 않는다.** 2번에서 보이는 것은 방금 쏜 카나리가 아니라 직전 주기(60초 전)에 쏜 것이다. 내 것이 도착할 때까지 기다리면 Lambda 가 30~60초를 붙잡고 있어야 해서 1분 주기에 상주 서버와 다를 게 없어진다.
 
@@ -43,7 +47,7 @@ pytest                                  # 네트워크 없이
 
 cp .env.example .env                    # 값을 채운 뒤
 set -a && . ./.env && set +a
-PYTHONPATH=src python -c 'from handler import Config, run; print(run(Config.from_env()))'
+PYTHONPATH=src python -c 'import state; from handler import Config, run; print(run(Config.from_env(), store=state.from_env()))'   # store 를 안 넘기면 STATE_FILE 을 무시해 매 주기 같은 문제를 다시 알린다
 ```
 
 ## 환경변수

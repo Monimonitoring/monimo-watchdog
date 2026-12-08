@@ -51,11 +51,12 @@ def run(
     now: Optional[datetime] = None,
 ) -> dict:
     """결과를 돌려주되 던지지 않는다. 한 주기가 실패해도 다음 주기는 그대로 돈다.
-    Slack 은 지난 주기와 달라진 항목만 : 문제가 생기면 [PROBLEM] 한 번, 풀리면 [RECOVERED] 한 번 (#26)"""
+    Slack 은 지난 주기와 달라진 항목만 : 문제가 생기면 [PROBLEM] 한 번, 풀리면 [RECOVERED] 한 번 (#26).
+    한 번 접속에 실패한 것은 두 주기 이어져야 [PROBLEM] 이다"""
     moment = report.stamp(now or datetime.now(timezone.utc))
     try:
-        result, problems, unknown = _observe(config, send_order, fetch_freshness, fetch_self_check)
-        lines = _reconcile(store, problems, unknown, moment)
+        result, problems, flaky, unknown = _observe(config, send_order, fetch_freshness, fetch_self_check)
+        lines = _reconcile(store, problems, flaky, unknown, moment)
         if lines:
             _quietly("Slack", post_slack, config.slack_webhook, "\n".join(lines))
         result["sent"] = len(lines)
@@ -66,21 +67,23 @@ def run(
 
 
 def _observe(config, send_order, fetch_freshness, fetch_self_check):
-    """이번 주기에 본 것. problems = 문제인 항목(key → 상세), unknown = 이번 주기에 알 수 없었던 항목(지난 상태를 그대로 둔다)"""
-    problems, unknown = {}, set()
-    result = {"result": _canary(config, send_order, fetch_freshness, problems, unknown)}
+    """이번 주기에 본 것. problems = 문제인 항목(key → 상세), flaky = 그중 한 번 접속에 실패한 것(두 주기 규칙),
+    unknown = 이번 주기에 알 수 없었던 항목(지난 상태를 그대로 둔다)"""
+    problems, flaky, unknown = {}, set(), set()
+    result = {"result": _canary(config, send_order, fetch_freshness, problems, flaky, unknown)}
     # 카나리가 어떻게 끝났든 자기 점검은 따로 본다. 둘은 서로 다른 것을 잡는다 (파이프라인 vs PG · Detector · Collector · Notifier)
-    result["self_check"] = _self_check(config, fetch_self_check, problems, unknown)
-    return result, problems, unknown
+    result["self_check"] = _self_check(config, fetch_self_check, problems, flaky, unknown)
+    return result, problems, flaky, unknown
 
 
-def _canary(config, send_order, fetch_freshness, problems, unknown) -> str:
+def _canary(config, send_order, fetch_freshness, problems, flaky, unknown) -> str:
     try:
         traceparent = send_order(config.shop_order_url)
     except Exception as e:
         log.exception("카나리 주문 호출 실패")
         # 카나리를 못 넣었으니 조회하면 직전 주기 것이 잡혀 "정상"으로 오판한다
         problems["order"] = report.failure_detail("주문 호출 실패", e)
+        flaky.add("order")
         unknown.update({"canary", "freshness"})
         return "ORDER_FAILED"
 
@@ -91,6 +94,7 @@ def _canary(config, send_order, fetch_freshness, problems, unknown) -> str:
     except Exception as e:
         log.exception("카나리 신선도 조회 실패")
         problems["freshness"] = report.failure_detail("조회 실패", e)
+        flaky.add("freshness")
         unknown.add("canary")
         return "FRESHNESS_UNREACHABLE"
 
@@ -102,73 +106,96 @@ def _canary(config, send_order, fetch_freshness, problems, unknown) -> str:
     return "STALE"
 
 
-def _self_check(config, fetch_self_check, problems, unknown) -> str:
-    """PG · Detector · Collector · Notifier 가 멈췄는지, 발송 큐가 쌓이는지 (backend #226 · #267).
+def _self_check(config, fetch_self_check, problems, flaky, unknown) -> str:
+    """PG · Detector · Collector · Notifier 가 멈췄는지, 발송 큐가 쌓이는지, 적재가 밀리는지 (backend #226 · #267 · #290).
     Detector 가 PG 에 막히면 경보 체계 전체가 조용해지고, Notifier 가 죽으면 그 사실을 알릴 것도 Notifier 라 밖에서 본다"""
     try:
         data = fetch_self_check(config.api_server_url, config.internal_token)
     except Exception as e:
         log.exception("자기 점검 조회 실패")
         problems["self_check"] = report.failure_detail("조회 실패", e)
+        flaky.add("self_check")
         unknown.update(report.SELF_CHECK_ITEMS)
         return "UNREACHABLE"
 
     found = report.self_check_problems(data)
     problems.update(found)
+    flaky.update(report.unreachable_items(data))
     log.info("자기 점검 %s %s", "문제 " + ",".join(found) if found else "정상", _summary(data))
     return "PROBLEM" if found else "OK"
 
 
-def _reconcile(store, problems: dict, unknown: set, now: str) -> list:
-    """지난 주기와 비교해 바뀐 항목의 줄만 만든다. 기억이 없으면(첫 주기 · 저장소 못 읽음 · 저장소 없음) 현재 문제를 전부 새로 알린다 —
-    조용해지는 쪽으로 실패하지 않게"""
-    previous = _load(store)
+def _reconcile(store, problems: dict, flaky: set, unknown: set, now: str) -> list:
+    """지난 주기와 비교해 바뀐 항목의 줄만 만든다. 기억이 없으면(첫 주기 · 저장소 못 읽음 · 저장소 없음) 현재 문제를 전부 새로 알린다 — 조용해지는 쪽으로 실패하지 않게.
+    flaky 는 처음 보면 대기(pending)로만 기억하고, 다음 주기도 문제면 처음 본 시각으로 [PROBLEM], 정상이면 [RECOVERED] 없이 지운다 :
+    배포 · 재시작의 몇 초 공백에 우연히 물어 울리지 않게"""
+    previous, remembered = _load(store)
     was_active = (previous or {}).get("active") or {}
-    active, opened, closed = {}, [], []
+    # #26 이 저장한 상태에는 pending 칸이 없다
+    was_pending = (previous or {}).get("pending") or {}
+    active, pending, opened, closed = {}, {}, [], []
     for key in report.ITEMS:
-        was = was_active.get(key)
+        was, first = was_active.get(key), was_pending.get(key)
         if key in unknown:
+            # 대기는 버린다 : 못 본 주기를 건너뛴 두 번은 연속이 아니다
             if was:
                 active[key] = was
             continue
-        if key in problems:
+        if key not in problems:
             if was:
-                active[key] = dict(was, detail=problems[key])
-            else:
-                active[key] = {"since": now, "detail": problems[key]}
-                opened.append(report.problem_line(key, problems[key], now))
-        elif was:
-            closed.append(report.recovered_line(key, was["since"], now))
-    _save(store, {"active": active, "updated_at": now})
-    return opened + closed
+                closed.append(report.recovered_line(key, was["since"], now))
+            continue
+        detail = problems[key]
+        if was:
+            active[key] = dict(was, detail=detail)
+            continue
+        since = first["since"] if first else now
+        waiting = key in flaky and not first and remembered
+        if waiting:
+            pending[key] = {"since": since, "detail": detail}
+        else:
+            active[key] = {"since": since, "detail": detail}
+        opened.append((report.problem_line(key, detail, since), waiting))
+    if pending:
+        log.info("대기 %s", ",".join(pending))
+    # 대기를 써 두지 못하면 다음 주기에 두 번째를 알아볼 수 없어 영영 조용해진다. 그때는 대기 없이 바로 보낸다
+    saved = _save(store, {"active": active, "pending": pending, "updated_at": now})
+    return [line for line, waiting in opened if not waiting or not saved] + closed
 
 
 def _load(store):
+    """(지난 상태, 기억을 읽었나). 표가 비어 있으면 (None, True) 다 : 기억은 되고 지난 것이 없을 뿐"""
     if store is None:
-        return None
+        return None, False
     try:
-        return store.load()
+        return store.load(), True
     except Exception:
         log.exception("지난 상태를 못 읽음 — 기억 없이 간다 (현재 문제를 다시 알린다)")
-        return None
+        return None, False
 
 
-def _save(store, snapshot: dict) -> None:
+def _save(store, snapshot: dict) -> bool:
     if store is None:
-        return
-    _quietly("상태 저장", store.save, snapshot)
+        return False
+    return _quietly("상태 저장", store.save, snapshot)
 
 
-def _quietly(what: str, call, *args) -> None:
+def _quietly(what: str, call, *args) -> bool:
     """실패를 로그로만 남긴다. 알림 · 핑 · 저장이 터져도 나머지 주기는 끝까지 간다"""
     try:
         call(*args)
+        return True
     except Exception:
         log.exception("%s 실패", what)
+        return False
 
 
 def _summary(data: dict) -> str:
     pg = data.get("postgres") or {}
     ages = " ".join(f"{key}_age={(data.get(key) or {}).get('age_sec')}" for key in report.AGE_ITEMS if key in data)
     outbox = data.get("outbox") or {}
-    return f"pg_ms={pg.get('ms')} {ages} outbox_oldest={outbox.get('oldest_pending_sec')} outbox_failed={outbox.get('failed_recent')}"
+    ingester = data.get("ingester") or {}
+    return (
+        f"pg_ms={pg.get('ms')} {ages} outbox_oldest={outbox.get('oldest_pending_sec')} outbox_failed={outbox.get('failed_recent')}"
+        f" ingester_age={ingester.get('age_sec')} ingester_topic={ingester.get('topic')} ingester_refresh={ingester.get('refresh_age_sec')}"
+    )
