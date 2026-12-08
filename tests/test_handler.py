@@ -3,12 +3,14 @@ from datetime import datetime, timedelta, timezone
 from handler import Config, run
 from state import MemoryStateStore
 
+# 운영(Lambda) 꼴 문구를 본다. 로컬 꼴([TEST])은 따로 본다
 CONFIG = Config(
     shop_order_url="http://shop/api/orders",
     api_server_url="http://api",
     internal_token="token",
     slack_webhook="http://slack",
     ping_url="http://ping",
+    deployed=True,
 )
 
 STALE = {"last_signal_at": "2026-10-01T00:00:00Z", "age_sec": 900, "threshold_sec": 180, "fresh": False}
@@ -59,12 +61,12 @@ class BrokenStore:
         raise ConnectionError("dynamodb down")
 
 
-def cycle(store, slack, *, freshness=FRESH, self_check=ALL_OK, order=Spy("tp"), at=T0, ping=None):
+def cycle(store, slack, *, freshness=FRESH, self_check=ALL_OK, order=Spy("tp"), at=T0, ping=None, config=CONFIG):
     """한 주기. 기본은 전부 정상"""
     fetch_freshness = freshness if isinstance(freshness, Spy) else Spy(freshness)
     fetch_self_check = self_check if isinstance(self_check, Spy) else Spy(self_check)
     return run(
-        CONFIG,
+        config,
         send_order=order,
         fetch_freshness=fetch_freshness,
         fetch_self_check=fetch_self_check,
@@ -124,6 +126,46 @@ def test_전부_정상이면_처음부터_조용하다():
     assert result == {"result": "FRESH", "self_check": "OK", "sent": 0}
     assert slack.calls == []
     assert store.state["active"] == {}
+
+
+# ── 로컬에서 보낸 글은 운영 경보와 구분된다
+
+
+def test_Lambda_밖에서_돌면_머리말_뒤에_TEST_가_붙는다():
+    store, slack = MemoryStateStore(), Spy()
+    local = CONFIG._replace(deployed=False)
+
+    cycle(store, slack, freshness=STALE, at=minutes(0), config=local)
+    cycle(store, slack, at=minutes(8), config=local)
+
+    assert texts(slack)[0].startswith("[monimo-watchdog][TEST][PROBLEM][CRITICAL] 카나리 끊김 — ")
+    assert texts(slack)[1].startswith("[monimo-watchdog][TEST][RECOVERED] 카나리 끊김 — 복구")
+
+
+def test_Lambda_인지는_런타임이_넣는_함수_이름으로_가른다(monkeypatch):
+    for name, value in (("SHOP_ORDER_URL", "s"), ("API_SERVER_URL", "a"), ("MONIMO_INTERNAL_TOKEN", "t"), ("SLACK_WEBHOOK", "w"), ("PING_URL", "p")):
+        monkeypatch.setenv(name, value)
+    monkeypatch.delenv("AWS_LAMBDA_FUNCTION_NAME", raising=False)
+    monkeypatch.setenv("TEST_PING_URL", "http://test-ping")
+    assert Config.from_env().deployed is False
+    assert Config.from_env().test_ping_url == "http://test-ping"
+
+    monkeypatch.setenv("AWS_LAMBDA_FUNCTION_NAME", "monimo-watchdog")
+    assert Config.from_env().deployed is True
+
+
+def test_핑은_Lambda_에서만_운영_주소로_로컬은_테스트_주소로_없으면_안_보낸다():
+    # 로컬이 운영 주소로 핑하면 운영 Lambda 가 죽어도 Healthchecks 가 살아 있다고 본다
+    local = CONFIG._replace(deployed=False)
+    cases = (
+        (CONFIG, [(CONFIG.ping_url,)]),
+        (local._replace(test_ping_url="http://test-ping"), [("http://test-ping",)]),
+        (local, []),
+    )
+    for config, expected in cases:
+        heartbeat = Spy()
+        cycle(MemoryStateStore(), Spy(), ping=heartbeat, config=config)
+        assert heartbeat.calls == expected, config
 
 
 # ── 카나리 쪽 실패
