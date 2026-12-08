@@ -444,6 +444,33 @@ def test_대기가_없던_옛_저장_모양도_그대로_읽힌다():
     assert set(store.state["pending"]) == {"notifier"}
 
 
+# ── Slack 전송이 실패하면 보낸 것으로 기억하지 않는다 (#31)
+
+
+def test_PROBLEM_전송이_실패하면_다음_주기에_처음_본_시각으로_다시_보낸다():
+    store, down, up = MemoryStateStore(), Spy(error=ConnectionError()), Spy()
+
+    failed = cycle(store, down, freshness=STALE, at=minutes(0))
+    cycle(store, up, freshness=STALE, at=minutes(1))
+
+    assert failed["sent"] == 0
+    assert texts(up) == [
+        "[monimo-watchdog][PROBLEM][CRITICAL] 카나리 끊김 — 마지막 신호 2026-10-01 09:00:00 KST, 900초 전 (기준 180초)"
+        " · 수집 길(shop → Collector → Kafka → Ingester → ClickHouse) 어딘가 멈춤 (감지 2026-10-29 21:33:00 KST)"
+    ]
+
+
+def test_RECOVERED_전송이_실패하면_열린_채로_두고_다음_주기에_다시_보낸다():
+    store, up, down = MemoryStateStore(), Spy(), Spy(error=ConnectionError())
+    cycle(store, up, freshness=STALE, at=minutes(0))
+
+    cycle(store, down, at=minutes(1))
+    assert "canary" in store.state["active"]
+
+    cycle(store, up, at=minutes(2))
+    assert texts(up)[1] == "[monimo-watchdog][RECOVERED] 카나리 끊김 — 복구 (감지 2026-10-29 21:33:00 KST, 복구 2026-10-29 21:35:00 KST, 2분)"
+
+
 # ── 기억이 없을 때
 
 

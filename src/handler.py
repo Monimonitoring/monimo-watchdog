@@ -59,14 +59,16 @@ def run(
 ) -> dict:
     """결과를 돌려주되 던지지 않는다. 한 주기가 실패해도 다음 주기는 그대로 돈다.
     Slack 은 지난 주기와 달라진 항목만 : 문제가 생기면 [PROBLEM] 한 번, 풀리면 [RECOVERED] 한 번 (#26).
-    한 번 접속에 실패한 것은 두 주기 이어져야 [PROBLEM] 이다"""
+    한 번 접속에 실패한 것은 두 주기 이어져야 [PROBLEM] 이다. Slack 전송이 실패하면 그 줄은 보낸 것으로 기억하지 않는다 (#31)"""
     moment = report.stamp(now or datetime.now(timezone.utc))
     try:
         result, problems, flaky, unknown = _observe(config, send_order, fetch_freshness, fetch_self_check)
-        lines = _reconcile(store, problems, flaky, unknown, moment, report.header(config.deployed))
-        if lines:
-            _quietly("Slack", post_slack, config.slack_webhook, "\n".join(lines))
-        result["sent"] = len(lines)
+        lines, unsent = _reconcile(store, problems, flaky, unknown, moment, report.header(config.deployed))
+        delivered = bool(lines) and _quietly("Slack", post_slack, config.slack_webhook, "\n".join(lines))
+        if lines and not delivered and unsent is not None:
+            # 보낸 것으로 기억하면 그 [PROBLEM] 은 다시 안 가고 나중에 [RECOVERED] 만 간다
+            _save(store, unsent)
+        result["sent"] = len(lines) if delivered else 0
         return result
     finally:
         # 판정이 어떻게 끝났든 보낸다. 안 보내면 Healthchecks 가 Watchdog 이 죽은 것으로 본다.
@@ -137,10 +139,10 @@ def _self_check(config, fetch_self_check, problems, flaky, unknown) -> str:
     return "PROBLEM" if found else "OK"
 
 
-def _reconcile(store, problems: dict, flaky: set, unknown: set, now: str, header: str) -> list:
-    """지난 주기와 비교해 바뀐 항목의 줄만 만든다. 기억이 없으면(첫 주기 · 저장소 못 읽음 · 저장소 없음) 현재 문제를 전부 새로 알린다 — 조용해지는 쪽으로 실패하지 않게.
-    flaky 는 처음 보면 대기(pending)로만 기억하고, 다음 주기도 문제면 처음 본 시각으로 [PROBLEM], 정상이면 [RECOVERED] 없이 지운다 :
-    배포 · 재시작의 몇 초 공백에 우연히 물어 울리지 않게"""
+def _reconcile(store, problems: dict, flaky: set, unknown: set, now: str, header: str):
+    """지난 주기와 비교해 바뀐 항목의 줄과, Slack 이 실패하면 저장할 상태(연 것은 처음 본 시각의 대기로, 닫은 것은 열린 채로)를 돌려준다.
+    기억이 없으면(첫 주기 · 저장소 못 읽음 · 저장소 없음) 현재 문제를 전부 새로 알린다 — 조용해지는 쪽으로 실패하지 않게. flaky 는 처음 보면 대기로만
+    기억하고, 다음 주기도 문제면 처음 본 시각으로 [PROBLEM], 정상이면 [RECOVERED] 없이 지운다 : 배포 · 재시작의 몇 초 공백에 우연히 물어 울리지 않게"""
     previous, remembered = _load(store)
     was_active = (previous or {}).get("active") or {}
     # #26 이 저장한 상태에는 pending 칸이 없다
@@ -155,7 +157,7 @@ def _reconcile(store, problems: dict, flaky: set, unknown: set, now: str, header
             continue
         if key not in problems:
             if was:
-                closed.append(report.recovered_line(key, was["since"], now, header))
+                closed.append((key, report.recovered_line(key, was["since"], now, header)))
             continue
         detail = problems[key]
         if was:
@@ -167,12 +169,19 @@ def _reconcile(store, problems: dict, flaky: set, unknown: set, now: str, header
             pending[key] = {"since": since, "detail": detail}
         else:
             active[key] = {"since": since, "detail": detail}
-        opened.append((report.problem_line(key, detail, since, header), waiting))
+        opened.append((key, report.problem_line(key, detail, since, header), waiting))
     if pending:
         log.info("대기 %s", ",".join(pending))
     # 대기를 써 두지 못하면 다음 주기에 두 번째를 알아볼 수 없어 영영 조용해진다. 그때는 대기 없이 바로 보낸다
     saved = _save(store, {"active": active, "pending": pending, "updated_at": now})
-    return [line for line, waiting in opened if not waiting or not saved] + closed
+    lines = [line for _, line, waiting in opened if not waiting or not saved] + [line for _, line in closed]
+    if not saved:
+        return lines, None
+    sent_open = [key for key, _, waiting in opened if not waiting]
+    unsent_active = {key: entry for key, entry in active.items() if key not in sent_open}
+    unsent_active.update({key: was_active[key] for key, _ in closed})
+    unsent_pending = dict(pending, **{key: active[key] for key in sent_open})
+    return lines, {"active": unsent_active, "pending": unsent_pending, "updated_at": now}
 
 
 def _load(store):
