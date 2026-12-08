@@ -103,7 +103,7 @@ def _canary(config, send_order, fetch_freshness, problems, unknown) -> str:
 
 
 def _self_check(config, fetch_self_check, problems, unknown) -> str:
-    """PG · Detector · Collector · Notifier 가 멈췄는지, 발송 큐가 쌓이는지 (backend #226 · #267).
+    """PG · Detector · Collector · Notifier 가 멈췄는지, 발송 큐가 쌓이는지, 적재가 밀리는지 (backend #226 · #267 · #290).
     Detector 가 PG 에 막히면 경보 체계 전체가 조용해지고, Notifier 가 죽으면 그 사실을 알릴 것도 Notifier 라 밖에서 본다"""
     try:
         data = fetch_self_check(config.api_server_url, config.internal_token)
@@ -171,4 +171,8 @@ def _summary(data: dict) -> str:
     pg = data.get("postgres") or {}
     ages = " ".join(f"{key}_age={(data.get(key) or {}).get('age_sec')}" for key in report.AGE_ITEMS if key in data)
     outbox = data.get("outbox") or {}
-    return f"pg_ms={pg.get('ms')} {ages} outbox_oldest={outbox.get('oldest_pending_sec')} outbox_failed={outbox.get('failed_recent')}"
+    ingester = data.get("ingester") or {}
+    return (
+        f"pg_ms={pg.get('ms')} {ages} outbox_oldest={outbox.get('oldest_pending_sec')} outbox_failed={outbox.get('failed_recent')}"
+        f" ingester_age={ingester.get('age_sec')} ingester_topic={ingester.get('topic')} ingester_refresh={ingester.get('refresh_age_sec')}"
+    )

@@ -14,13 +14,17 @@ CONFIG = Config(
 STALE = {"last_signal_at": "2026-10-01T00:00:00Z", "age_sec": 900, "threshold_sec": 180, "fresh": False}
 FRESH = {"last_signal_at": "2026-10-01T00:00:00Z", "age_sec": 15, "threshold_sec": 180, "fresh": True}
 
-# 자기 점검 응답 (backend #226 · #267). 다섯 다 ok
+# 자기 점검 응답 (backend #226 · #267 · #290). 여섯 다 ok
 ALL_OK = {
     "postgres": {"ok": True, "ms": 3, "error": None},
     "detector": {"ok": True, "age_sec": 11.2, "max_sec": 180, "error": None},
     "collector": {"ok": True, "age_sec": 8.0, "max_sec": 180, "error": None},
     "notifier": {"ok": True, "age_sec": 2.5, "max_sec": 180, "error": None},
     "outbox": {"ok": True, "oldest_pending_sec": None, "failed_recent": 0, "max_sec": 180, "error": None},
+    "ingester": {
+        "ok": True, "age_sec": 0.0, "max_sec": 60, "topic": "raw.traces", "lag_records": 0.0,
+        "refresh_age_sec": 4.1, "refresh_max_sec": 60, "error": None,
+    },
 }
 
 T0 = datetime(2026, 10, 29, 12, 33, 0, tzinfo=timezone.utc)
@@ -236,14 +240,37 @@ def test_발송_큐가_쌓이면_적체_한_줄_실패만_있으면_실패_수�
     assert all("None" not in t for t in texts(slack))
 
 
-def test_응답에_notifier_outbox_가_없으면_옛_API_server_로_보고_건너뛴다():
+def test_응답에_notifier_outbox_ingester_가_없으면_옛_API_server_로_보고_건너뛴다():
     slack = Spy()
-    old = {k: v for k, v in ALL_OK.items() if k in ("postgres", "detector", "collector")}
+    before_267 = {k: v for k, v in ALL_OK.items() if k in ("postgres", "detector", "collector")}
+    before_290 = {k: v for k, v in ALL_OK.items() if k != "ingester"}
+    ingester_null = dict(ALL_OK, ingester=None)
 
-    result = cycle(MemoryStateStore(), slack, self_check=old)
-
-    assert result == {"result": "FRESH", "self_check": "OK", "sent": 0}
+    for old in (before_267, before_290, ingester_null):
+        result = cycle(MemoryStateStore(), slack, self_check=old)
+        assert result == {"result": "FRESH", "self_check": "OK", "sent": 0}
     assert slack.calls == []
+
+
+def ingester(**fields) -> dict:
+    return dict(ALL_OK, ingester=dict(ALL_OK["ingester"], ok=False, **fields))
+
+
+def test_Ingester_는_error_로_나눠_접속_못_함_랙_못_잼_밀림을_응답의_기준값으로_적는다():
+    slack = Spy()
+    unreachable = ingester(age_sec=None, topic=None, lag_records=None, refresh_age_sec=None, error="unreachable")
+    stale = ingester(refresh_age_sec=95.3, refresh_max_sec=45, error="stale")
+    behind = ingester(age_sec=124.6, max_sec=90, topic="raw.logs", lag_records=1834.0)
+
+    for data in (unreachable, stale, behind):
+        cycle(MemoryStateStore(), slack, self_check=data)
+
+    meaning = " · 새 신호가 ClickHouse 에 늦게 들어감 · 화면 · 경보가 늦음 (감지 2026-10-29 21:33:00 KST)"
+    assert texts(slack) == [
+        "[monimo-watchdog][PROBLEM][CRITICAL] Ingester 적재 밀림 — 관리 포트 접속 못 함 (unreachable)" + meaning,
+        "[monimo-watchdog][PROBLEM][CRITICAL] Ingester 적재 밀림 — 랙을 95초째 못 잼 (stale, 기준 45초)" + meaning,
+        "[monimo-watchdog][PROBLEM][CRITICAL] Ingester 적재 밀림 — raw.logs 이 125초째 밀림, 1834건 (기준 90초)" + meaning,
+    ]
 
 
 def test_자기_점검_조회가_터지면_그것만_알리고_항목_상태는_그대로_둔다():

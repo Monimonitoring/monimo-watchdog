@@ -16,6 +16,7 @@ WARNING = "WARNING"
 ITEMS = {
     "order": ("카나리 주문 실패", CRITICAL, "쇼핑몰 주문 API 가 안 받음 · 신선도 조회는 건너뜀"),
     "canary": ("카나리 끊김", CRITICAL, "수집 길(shop → Collector → Kafka → Ingester → ClickHouse) 어딘가 멈춤"),
+    "ingester": ("Ingester 적재 밀림", CRITICAL, "새 신호가 ClickHouse 에 늦게 들어감 · 화면 · 경보가 늦음"),
     "freshness": ("API server 신선도 조회 실패", CRITICAL, "파이프라인이 아니라 API server 쪽일 수 있음"),
     "self_check": ("API server 자기 점검 조회 실패", CRITICAL, "API server 가 죽었거나 내부 문이 막힘"),
     "postgres": ("PostgreSQL 응답 없음", CRITICAL, "경보 판정 · 설정 · 발송 전부 멈춤"),
@@ -31,7 +32,7 @@ AGE_ITEMS = ("detector", "collector", "notifier")
 EXCEPTION_WORDS = ((TimeoutError, "응답 없음"), (ConnectionError, "접속 못 함"))
 
 # 자기 점검 조회가 터지면 상태를 알 수 없는 항목
-SELF_CHECK_ITEMS = ("postgres", *AGE_ITEMS, "outbox")
+SELF_CHECK_ITEMS = ("postgres", *AGE_ITEMS, "outbox", "ingester")
 
 
 def stale_detail(freshness: dict) -> str:
@@ -72,6 +73,9 @@ def self_check_problems(data: dict) -> dict:
     outbox = _outbox_detail(data)
     if outbox:
         problems["outbox"] = outbox
+    ingester = _ingester_detail(data)
+    if ingester:
+        problems["ingester"] = ingester
     return problems
 
 
@@ -107,6 +111,28 @@ def _outbox_detail(data: dict):
     if oldest is None:
         return f"{failed} (재시도 한도 도달)"
     return f"미발송 가장 오래된 것 {round(oldest)}초째 (기준 {item.get('max_sec')}초), {failed}"
+
+
+def _ingester_detail(data: dict):
+    """컨슈머 랙 (backend #290 · ADR #75 · #77). 기준값은 응답의 max_sec · refresh_max_sec 을 그대로 적는다"""
+    item = data.get("ingester")
+    if item is None or item.get("ok"):
+        return None
+    error = item.get("error")
+    if error == "unreachable":
+        return "관리 포트 접속 못 함 (unreachable)"
+    if error == "stale":
+        return f"랙을 {_seconds(item.get('refresh_age_sec'))}못 잼 (stale, 기준 {item.get('refresh_max_sec')}초)"
+    if error:
+        return f"랙을 못 읽음 ({error})"
+    records = item.get("lag_records")
+    count = "" if records is None else f", {round(records)}건"
+    return f"{item.get('topic')} 이 {_seconds(item.get('age_sec'))}밀림{count} (기준 {item.get('max_sec')}초)"
+
+
+def _seconds(value) -> str:
+    # 숫자가 null 로 와도 한 주기가 터지지 않게 그 토막만 뺀다
+    return "" if value is None else f"{round(value)}초째 "
 
 
 def problem_line(key: str, detail: str, since: str) -> str:
