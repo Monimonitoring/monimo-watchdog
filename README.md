@@ -26,7 +26,7 @@ Watchdog: 우리 스택 바깥에서 카나리 데이터로 파이프라인이 �
 3. `fresh` 가 false 면 「카나리 끊김」
 4. `GET /api/v1/internal/self-check` (`X-Internal-Token`, backend #226 · #267 · #290) — PG 두드림 · Detector · Collector · Notifier 낡음 게이지 · 발송 큐 적체 · Ingester 컨슈머 랙. `ok` 가 false 인 항목마다 문제 하나
 5. 지난 주기 결과(DynamoDB, 로컬은 파일)와 비교해 **바뀐 항목만** 전용 Slack 웹훅으로. 문제가 생기면 `[monimo-watchdog][PROBLEM][심각도] 이름 — 값 · 뜻 (감지 시각)` 한 번, 풀리면 `[monimo-watchdog][RECOVERED] 이름 — 복구 (감지, 복구, 걸린 시간)` 한 번. 같은 상태가 이어지는 동안은 조용하다 (#26). 한 번 접속에 실패한 것은 두 주기 이어져야 보낸다 (#28, 아래)
-6. 무엇으로 끝났든 Healthchecks.io 핑
+6. 무엇으로 끝났든 Healthchecks.io 핑 (로컬은 `TEST_PING_URL` 로, #29)
 
 **자기 점검은 카나리와 따로 본다.** 카나리는 "신호가 끝까지 흐르나", 자기 점검은 "PG · Detector · Collector · Notifier 가 멈췄나, 경보가 Slack 으로 나가나" 다. backend #208 ⑥ 실측에서 PG 를 멈추자 Detector · Notifier 가 PG 에 막혀 경보가 0건이었고, probe · 카나리도 PG 를 안 봐서 밖에서 보는 눈이 Watchdog 뿐이었다. Notifier 는 둘로 본다 (backend #267) : 게이지는 "큐 읽기가 멈췄나"(죽음 · PG 막힘), 발송 큐 적체는 "읽는데 안 나가나"(웹훅 틀림 · 5xx · 서킷 OPEN) — 게이지만으로는 뒤의 것을 못 잡는다. Ingester 는 컨슈머 랙으로 본다 (backend #290 · ADR #75) : `unreachable` 은 관리 포트 접속 실패, `stale` 은 Ingester 가 랙을 못 재는 것, 그 밖은 가장 늦은 토픽이 몇 초째 몇 건 밀렸는지. 기준값은 응답의 `max_sec` · `refresh_max_sec` 을 그대로 적는다. 응답에 없는 항목은 건너뛴다(옛 API server). 결과의 `self_check` 는 `OK` · `PROBLEM` · `UNREACHABLE`.
 
@@ -50,6 +50,8 @@ set -a && . ./.env && set +a
 PYTHONPATH=src python -c 'import state; from handler import Config, run; print(run(Config.from_env(), store=state.from_env()))'   # store 를 안 넘기면 STATE_FILE 을 무시해 매 주기 같은 문제를 다시 알린다
 ```
 
+로컬(Lambda 밖)에서 돌면 운영 신호를 건드리지 않는다 (#29). Slack 은 머리말 뒤에 `[TEST]` 가 붙고(`[monimo-watchdog][TEST][PROBLEM][CRITICAL] …`), 핑은 `PING_URL` 이 아니라 `TEST_PING_URL` 로 간다(없으면 안 보낸다). 로컬이 운영 체크로 핑하면 운영 Lambda 가 죽어도 Healthchecks 가 살아 있다고 보기 때문이다. Lambda 인지는 런타임이 늘 넣는 `AWS_LAMBDA_FUNCTION_NAME` 으로 가르므로 설정할 것이 없다.
+
 ## 환경변수
 
 실제 값은 레포에 올리지 않는다. `.env.example` 에 이름만 적는다.
@@ -58,7 +60,8 @@ PYTHONPATH=src python -c 'import state; from handler import Config, run; print(r
 |---|---|
 | `SHOP_ORDER_URL` | 카나리가 호출할 쇼핑몰 주문 API. 게이트웨이(8090)를 거친다 (shop `#26`). 상품은 재고 표에 있는 `P-100` |
 | `API_SERVER_URL` | 카나리 신선도를 조회할 API server |
-| `PING_URL` | Healthchecks.io 핑 주소 (Dead Man's Switch) |
+| `PING_URL` | Healthchecks.io 핑 주소 (Dead Man's Switch). Lambda 에서만 쓴다 |
+| `TEST_PING_URL` | 로컬에서 핑할 Healthchecks 테스트용 체크 (#29). 비면 로컬은 핑하지 않는다. Terraform 에는 없다 |
 | `MONIMO_INTERNAL_TOKEN` | 내부 문 출입증. API server 의 같은 이름 값과 맞춘다 |
 | `SLACK_WEBHOOK` | Watchdog 전용 슬랙 웹훅 (관제 스택과 별도 채널) |
 | `STATE_TABLE` | 지난 주기 결과를 기억할 DynamoDB 표 (#26). 운영은 Terraform 이 넣는다 |
@@ -91,6 +94,7 @@ Terraform 에 기본값을 두지 않았다. 아래가 정해져야 `terraform p
 | `terraform.tfvars` | `aws_region`(서울 `ap-northeast-2`, 스택과 같은 리전 · backend ADR `#62`) · `shop_order_url` · `api_server_url` |
 | `terraform.tfvars` 또는 `TF_VAR_*` | `monimo_internal_token`(API server 와 같은 값) · `slack_webhook` · `ping_url` |
 | 레포 Secret `AWS_DEPLOY_ROLE_ARN` | GitHub OIDC 를 신뢰하는 배포 역할 |
+| Healthchecks.io 체크 (운영 · 테스트용) | 주기 1분 · 유예(Grace Time) 2분 → 마지막 핑 뒤 3분에 DOWN. 더 줄이지 않는다 : 일정이 ±59초 흔들리고 한 주기가 최대 45초(`lambda_timeout_sec`)라 정상이어도 핑 간격이 약 160초까지 벌어진다 |
 | 레포 Variable `AWS_REGION` · `LAMBDA_FUNCTION_NAME` | `terraform output` 으로 나온다. **이 둘이 비어 있으면 `deploy.yml` 이 통째로 건너뛴다** |
 | (Terraform 이 만든다) | DynamoDB 표 `monimo-watchdog-state` 와 Lambda 의 GetItem · PutItem 권한 (#26). 온디맨드, 1분에 읽기 1 · 쓰기 1 이라 월 센트 단위 |
 
