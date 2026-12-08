@@ -146,10 +146,26 @@ def test_Lambda_인지는_런타임이_넣는_함수_이름으로_가른다(monk
     for name, value in (("SHOP_ORDER_URL", "s"), ("API_SERVER_URL", "a"), ("MONIMO_INTERNAL_TOKEN", "t"), ("SLACK_WEBHOOK", "w"), ("PING_URL", "p")):
         monkeypatch.setenv(name, value)
     monkeypatch.delenv("AWS_LAMBDA_FUNCTION_NAME", raising=False)
+    monkeypatch.setenv("TEST_PING_URL", "http://test-ping")
     assert Config.from_env().deployed is False
+    assert Config.from_env().test_ping_url == "http://test-ping"
 
     monkeypatch.setenv("AWS_LAMBDA_FUNCTION_NAME", "monimo-watchdog")
     assert Config.from_env().deployed is True
+
+
+def test_핑은_Lambda_에서만_운영_주소로_로컬은_테스트_주소로_없으면_안_보낸다():
+    # 로컬이 운영 주소로 핑하면 운영 Lambda 가 죽어도 Healthchecks 가 살아 있다고 본다
+    local = CONFIG._replace(deployed=False)
+    cases = (
+        (CONFIG, [(CONFIG.ping_url,)]),
+        (local._replace(test_ping_url="http://test-ping"), [("http://test-ping",)]),
+        (local, []),
+    )
+    for config, expected in cases:
+        heartbeat = Spy()
+        cycle(MemoryStateStore(), Spy(), ping=heartbeat, config=config)
+        assert heartbeat.calls == expected, config
 
 
 # ── 카나리 쪽 실패

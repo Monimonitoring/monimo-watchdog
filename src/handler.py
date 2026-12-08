@@ -24,8 +24,10 @@ class Config(NamedTuple):
     internal_token: str
     slack_webhook: str
     ping_url: str
-    # False 면 Slack 머리말에 [TEST] 를 붙인다
+    # False 면 Slack 머리말에 [TEST] 를 붙이고 핑은 test_ping_url 로 보낸다
     deployed: bool = False
+    # Lambda 밖에서 핑할 Healthchecks 테스트용 체크. 비면 로컬은 핑하지 않는다
+    test_ping_url: str = ""
 
     @classmethod
     def from_env(cls) -> "Config":
@@ -37,6 +39,7 @@ class Config(NamedTuple):
             ping_url=os.environ["PING_URL"],
             # Lambda 런타임이 늘 넣는 값으로 가른다. 설정값으로 두면 빠뜨렸을 때 로컬 글이 운영 경보처럼, 또는 운영 경보가 테스트처럼 보인다
             deployed=bool(os.environ.get("AWS_LAMBDA_FUNCTION_NAME")),
+            test_ping_url=os.environ.get("TEST_PING_URL", ""),
         )
 
 
@@ -66,8 +69,13 @@ def run(
         result["sent"] = len(lines)
         return result
     finally:
-        # 판정이 어떻게 끝났든 보낸다. 안 보내면 Healthchecks 가 Watchdog 이 죽은 것으로 본다
-        _quietly("Healthchecks 핑", ping, config.ping_url)
+        # 판정이 어떻게 끝났든 보낸다. 안 보내면 Healthchecks 가 Watchdog 이 죽은 것으로 본다.
+        # 로컬은 운영 주소로 보내지 않는다 : 운영 Lambda 가 죽어도 로컬 핑 때문에 Healthchecks 가 살아 있다고 본다
+        target = config.ping_url if config.deployed else config.test_ping_url
+        if target:
+            _quietly("Healthchecks 핑", ping, target)
+        else:
+            log.info("Lambda 밖이고 TEST_PING_URL 이 없어 핑하지 않는다")
 
 
 def _observe(config, send_order, fetch_freshness, fetch_self_check):
