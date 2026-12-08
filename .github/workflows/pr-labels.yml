@@ -1,11 +1,12 @@
 # PR 라벨 3종(area/* · type/* · size/*)을 한 작업에서 순서대로 붙인다.
 # 나눠 두면 안 된다 — actions/labeler 는 마지막에 라벨 목록을 통째로 바꾸므로(setLabels),
 # 그 사이에 다른 워크플로가 붙인 라벨을 지운다. 실제로 type/* 가 1초 만에 사라졌다 (#8)
-# pull_request_target 이지만 PR 코드를 내려받거나 실행하지 않으므로 안전하다.
+# pull_request 로 돈다 : GitHub 가 2026-12-02 부터 공개 레포의 pull_request_target 을 기본으로 막는다(startup_failure).
+# 비밀값 없이 GITHUB_TOKEN 만 쓰므로 이것으로 된다. 포크에서 온 PR 은 토큰이 읽기 전용이라 라벨이 안 붙는다
 name: PR Labels
 
 on:
-  pull_request_target:
+  pull_request:
     # edited 는 제목이 바뀌었을 때 type 을 다시 잡으려고 받는다
     types: [opened, edited, synchronize, reopened]
 
