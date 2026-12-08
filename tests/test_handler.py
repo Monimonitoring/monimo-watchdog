@@ -85,7 +85,7 @@ def test_카나리가_끊기면_PROBLEM_한_줄_심각도와_뜻과_감지_시�
 
     assert result == {"result": "STALE", "self_check": "OK", "sent": 1}
     assert texts(slack) == [
-        "[PROBLEM][CRITICAL] 카나리 끊김 — 마지막 신호 2026-10-01 09:00:00 KST, 900초 전 (기준 180초)"
+        "[monimo-watchdog][PROBLEM][CRITICAL] 카나리 끊김 — 마지막 신호 2026-10-01 09:00:00 KST, 900초 전 (기준 180초)"
         " · 수집 길(shop → Collector → Kafka → Ingester → ClickHouse) 어딘가 멈춤 (감지 2026-10-29 21:33:00 KST)"
     ]
 
@@ -107,7 +107,7 @@ def test_풀리면_RECOVERED_한_줄에_걸린_시간이_있다():
     result = cycle(store, slack, freshness=FRESH, at=minutes(8))
 
     assert result == {"result": "FRESH", "self_check": "OK", "sent": 1}
-    assert texts(slack)[1] == "[RECOVERED] 카나리 끊김 — 복구 (감지 2026-10-29 21:33:00 KST, 복구 2026-10-29 21:41:00 KST, 8분)"
+    assert texts(slack)[1] == "[monimo-watchdog][RECOVERED] 카나리 끊김 — 복구 (감지 2026-10-29 21:33:00 KST, 복구 2026-10-29 21:41:00 KST, 8분)"
     # 복구 뒤에는 기억에서 지워져 다음 주기는 조용하다
     assert cycle(store, slack, at=minutes(9))["sent"] == 0
 
@@ -156,7 +156,7 @@ def test_주문이_실패하면_조회를_건너뛰고_PROBLEM_이_가고_핑은
     # 조회했으면 직전 주기 카나리가 잡혀 "정상" 으로 오판했을 자리다
     assert result["result"] == "ORDER_FAILED"
     assert freshness.calls == []
-    assert "[PROBLEM][CRITICAL] 카나리 주문 실패 — 주문 호출 실패 (ConnectionError) · 쇼핑몰 주문 API 가 안 받음" in texts(slack)[0]
+    assert "[monimo-watchdog][PROBLEM][CRITICAL] 카나리 주문 실패 — 주문 호출 실패 (ConnectionError) · 쇼핑몰 주문 API 가 안 받음" in texts(slack)[0]
     assert heartbeat.calls == [(CONFIG.ping_url,)]
 
 
@@ -168,7 +168,7 @@ def test_신선도_조회가_터지면_카나리_상태는_모르는_것으로_�
 
     assert result["result"] == "FRESHNESS_UNREACHABLE"
     assert texts(slack)[1] == (
-        "[PROBLEM][CRITICAL] API server 신선도 조회 실패 — 조회 실패 (TimeoutError)"
+        "[monimo-watchdog][PROBLEM][CRITICAL] API server 신선도 조회 실패 — 조회 실패 (TimeoutError)"
         " · 파이프라인이 아니라 API server 쪽일 수 있음 (감지 2026-10-29 21:34:00 KST)"
     )
     assert "canary" in store.state["active"]  # 끊김은 아직 열려 있다
@@ -185,7 +185,7 @@ def test_PG_만_멈추면_그_한_줄만_간다():
 
     assert result == {"result": "FRESH", "self_check": "PROBLEM", "sent": 1}
     assert texts(slack) == [
-        "[PROBLEM][CRITICAL] PostgreSQL 응답 없음 — 5003ms, timeout · 경보 판정 · 설정 · 발송 전부 멈춤 (감지 2026-10-29 21:33:00 KST)"
+        "[monimo-watchdog][PROBLEM][CRITICAL] PostgreSQL 응답 없음 — 5003ms, timeout · 경보 판정 · 설정 · 발송 전부 멈춤 (감지 2026-10-29 21:33:00 KST)"
     ]
 
 
@@ -201,10 +201,12 @@ def test_여러_항목이_한_번에_멈추면_한_메시지에_줄마다_심각
 
     assert len(slack.calls) == 1
     lines = texts(slack)[0].split("\n")
-    assert lines[0].startswith("[PROBLEM][CRITICAL] PostgreSQL 응답 없음 — 5001ms, timeout")
-    assert lines[1].startswith("[PROBLEM][CRITICAL] Detector 평가 멈춤 — 251초째 (기준 180초) · 경보가 안 만들어짐")
-    assert lines[2].startswith("[PROBLEM][WARNING] Collector 비율 갱신 멈춤 — 게이지 못 읽음 (unreachable) · 샘플링이 낡은 값으로 돔")
+    assert lines[0].startswith("[monimo-watchdog][PROBLEM][CRITICAL] PostgreSQL 응답 없음 — 5001ms, timeout")
+    assert lines[1].startswith("[monimo-watchdog][PROBLEM][CRITICAL] Detector 평가 멈춤 — 251초째 (기준 180초) · 경보가 안 만들어짐")
+    assert lines[2].startswith("[monimo-watchdog][PROBLEM][WARNING] Collector 비율 갱신 멈춤 — 게이지 못 읽음 (unreachable) · 샘플링이 낡은 값으로 돔")
     assert "None" not in texts(slack)[0].replace("(unreachable)", "")
+    # 줄마다 머리말이 붙어 Slack 에서 Watchdog 이 보낸 줄로 거를 수 있다. 이모지는 넣지 않는다
+    assert all(line.startswith("[monimo-watchdog][PROBLEM][") for line in lines)
 
 
 def test_Notifier_큐_읽기가_멈추면_경보가_안_나간다는_뜻이_붙는다():
@@ -214,7 +216,7 @@ def test_Notifier_큐_읽기가_멈추면_경보가_안_나간다는_뜻이_붙�
     cycle(MemoryStateStore(), slack, self_check=stuck)
 
     assert texts(slack) == [
-        "[PROBLEM][CRITICAL] Notifier 큐 읽기 멈춤 — 412초째 (기준 180초) · 경보가 Slack 으로 안 나감 (감지 2026-10-29 21:33:00 KST)"
+        "[monimo-watchdog][PROBLEM][CRITICAL] Notifier 큐 읽기 멈춤 — 412초째 (기준 180초) · 경보가 Slack 으로 안 나감 (감지 2026-10-29 21:33:00 KST)"
     ]
 
 
@@ -228,7 +230,7 @@ def test_발송_큐가_쌓이면_적체_한_줄_실패만_있으면_실패_수�
     cycle(MemoryStateStore(), slack, self_check=failed_only)
     cycle(MemoryStateStore(), slack, self_check=unreadable)
 
-    assert "[PROBLEM][CRITICAL] 발송 적체 — 미발송 가장 오래된 것 301초째 (기준 180초), 최근 실패 2건 · 경보가 Slack 으로 안 나감" in texts(slack)[0]
+    assert "[monimo-watchdog][PROBLEM][CRITICAL] 발송 적체 — 미발송 가장 오래된 것 301초째 (기준 180초), 최근 실패 2건 · 경보가 Slack 으로 안 나감" in texts(slack)[0]
     assert "발송 적체 — 최근 실패 1건 (재시도 한도 도달)" in texts(slack)[1]
     assert "발송 적체 — 발송 큐를 못 봄 (timeout)" in texts(slack)[2]
     assert all("None" not in t for t in texts(slack))
@@ -252,14 +254,14 @@ def test_자기_점검_조회가_터지면_그것만_알리고_항목_상태는_
     result = cycle(store, slack, self_check=Spy(error=TimeoutError()), at=minutes(1))
 
     assert result["self_check"] == "UNREACHABLE"
-    assert texts(slack)[1].startswith("[PROBLEM][CRITICAL] API server 자기 점검 조회 실패 — 조회 실패 (TimeoutError) · API server 가 죽었거나")
+    assert texts(slack)[1].startswith("[monimo-watchdog][PROBLEM][CRITICAL] API server 자기 점검 조회 실패 — 조회 실패 (TimeoutError) · API server 가 죽었거나")
     assert "postgres" in store.state["active"]  # PG 문제는 복구로 안 친다 : 이번 주기엔 알 수 없었다
 
     # 조회가 돌아오고 PG 도 멀쩡하면 둘 다 복구
     result = cycle(store, slack, at=minutes(5))
     assert result["sent"] == 2
-    assert "[RECOVERED] API server 자기 점검 조회 실패 — 복구 (감지 2026-10-29 21:34:00 KST, 복구 2026-10-29 21:38:00 KST, 4분)" in texts(slack)[2]
-    assert "[RECOVERED] PostgreSQL 응답 없음 — 복구 (감지 2026-10-29 21:33:00 KST, 복구 2026-10-29 21:38:00 KST, 5분)" in texts(slack)[2]
+    assert "[monimo-watchdog][RECOVERED] API server 자기 점검 조회 실패 — 복구 (감지 2026-10-29 21:34:00 KST, 복구 2026-10-29 21:38:00 KST, 4분)" in texts(slack)[2]
+    assert "[monimo-watchdog][RECOVERED] PostgreSQL 응답 없음 — 복구 (감지 2026-10-29 21:33:00 KST, 복구 2026-10-29 21:38:00 KST, 5분)" in texts(slack)[2]
 
 
 # ── 기억이 없을 때

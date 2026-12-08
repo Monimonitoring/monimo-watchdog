@@ -5,6 +5,9 @@ from datetime import datetime, timedelta, timezone
 # Slack 에 보이는 시각만 한국 시각. 저장 · 걸린 시간 계산은 UTC 그대로다 (이미 저장된 상태를 같은 꼴로 읽어야 한다)
 KST = timezone(timedelta(hours=9), "KST")
 
+# 모든 줄 앞에 붙는다. 같은 채널에 다른 경보가 섞여도 Watchdog 이 보낸 줄로 거를 수 있게
+HEADER = "[monimo-watchdog]"
+
 CRITICAL = "CRITICAL"
 WARNING = "WARNING"
 
@@ -80,12 +83,12 @@ def _outbox_detail(data: dict):
 
 def problem_line(key: str, detail: str, since: str) -> str:
     name, severity, meaning = ITEMS[key]
-    return f"[PROBLEM][{severity}] {name} — {detail} · {meaning} (감지 {local(since)})"
+    return f"{HEADER}[PROBLEM][{severity}] {name} — {detail} · {meaning} (감지 {local(since)})"
 
 
 def recovered_line(key: str, since: str, now: str) -> str:
     name, _, _ = ITEMS[key]
-    return f"[RECOVERED] {name} — 복구 (감지 {local(since)}, 복구 {local(now)}, {duration_text(since, now)})"
+    return f"{HEADER}[RECOVERED] {name} — 복구 (감지 {local(since)}, 복구 {local(now)}, {duration_text(since, now)})"
 
 
 def duration_text(since: str, now: str) -> str:
