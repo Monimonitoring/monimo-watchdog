@@ -81,6 +81,12 @@ def self_check_problems(data: dict) -> dict:
     return problems
 
 
+def unreachable_items(data: dict) -> set:
+    """관리 포트 접속에 실패한 항목. 배포 · 재시작의 몇 초 공백에도 나오므로 두 주기 규칙을 탄다.
+    기준 넘김 · stale · 밀림은 이미 오래 이어진 것만 false 로 오므로 여기 넣지 않는다"""
+    return {key for key in (*AGE_ITEMS, "ingester") if (data.get(key) or {}).get("error") == "unreachable"}
+
+
 def _postgres_detail(pg: dict) -> str:
     """API server 가 SELECT 1 을 기한에 끊으면 error=timeout 과 그때까지 걸린 ms 가 온다. 기한은 응답에 없어 ms 에서 읽는다"""
     ms, error = pg.get("ms"), pg.get("error")
