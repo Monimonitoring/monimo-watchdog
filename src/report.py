@@ -8,6 +8,8 @@ KST = timezone(timedelta(hours=9), "KST")
 
 # 모든 줄 앞에 붙는다. 같은 채널에 다른 경보가 섞여도 Watchdog 이 보낸 줄로 거를 수 있게
 HEADER = "[monimo-watchdog]"
+# 운영(Lambda) 밖에서 보낸 글. 로컬 확인이 실제 채널로 가도 팀이 장애로 오해하지 않게
+TEST_HEADER = HEADER + "[TEST]"
 
 CRITICAL = "CRITICAL"
 WARNING = "WARNING"
@@ -143,16 +145,20 @@ def _seconds(value) -> str:
     return "" if value is None else f"{round(value)}초째 "
 
 
-def problem_line(key: str, detail: str, since: str) -> str:
+def header(deployed: bool) -> str:
+    return HEADER if deployed else TEST_HEADER
+
+
+def problem_line(key: str, detail: str, since: str, head: str = HEADER) -> str:
     name, severity, meaning = ITEMS[key]
     if key == "self_check":
         meaning += f" · 그동안 {' · '.join(SUBJECTS[item] for item in SELF_CHECK_ITEMS)} 는 확인 못 함"
-    return f"{HEADER}[PROBLEM][{severity}] {name} — {detail} · {meaning} (감지 {local(since)})"
+    return f"{head}[PROBLEM][{severity}] {name} — {detail} · {meaning} (감지 {local(since)})"
 
 
-def recovered_line(key: str, since: str, now: str) -> str:
+def recovered_line(key: str, since: str, now: str, head: str = HEADER) -> str:
     name, _, _ = ITEMS[key]
-    return f"{HEADER}[RECOVERED] {name} — 복구 (감지 {local(since)}, 복구 {local(now)}, {duration_text(since, now)})"
+    return f"{head}[RECOVERED] {name} — 복구 (감지 {local(since)}, 복구 {local(now)}, {duration_text(since, now)})"
 
 
 def duration_text(since: str, now: str) -> str:
