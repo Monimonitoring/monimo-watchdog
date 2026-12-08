@@ -1,6 +1,9 @@
 """판정 결과를 항목(finding)으로 모으고 Slack 문구를 만든다. 항목마다 심각도와 "그래서 무엇이 안 되는가" 를 붙인다 (#26)."""
 
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
+
+# Slack 에 보이는 시각만 한국 시각. 저장 · 걸린 시간 계산은 UTC 그대로다 (이미 저장된 상태를 같은 꼴로 읽어야 한다)
+KST = timezone(timedelta(hours=9), "KST")
 
 CRITICAL = "CRITICAL"
 WARNING = "WARNING"
@@ -29,7 +32,7 @@ def stale_detail(freshness: dict) -> str:
     threshold = freshness.get("threshold_sec")
     if freshness.get("age_sec") is None:
         return f"마지막 신호 없음 (기준 {threshold}초)"
-    return f"마지막 신호 {freshness['last_signal_at']}, {freshness['age_sec']}초 전 (기준 {threshold}초)"
+    return f"마지막 신호 {local(freshness['last_signal_at'])}, {freshness['age_sec']}초 전 (기준 {threshold}초)"
 
 
 def failure_detail(what: str, error: BaseException) -> str:
@@ -77,12 +80,12 @@ def _outbox_detail(data: dict):
 
 def problem_line(key: str, detail: str, since: str) -> str:
     name, severity, meaning = ITEMS[key]
-    return f"[PROBLEM][{severity}] {name} — {detail} · {meaning} (감지 {since})"
+    return f"[PROBLEM][{severity}] {name} — {detail} · {meaning} (감지 {local(since)})"
 
 
 def recovered_line(key: str, since: str, now: str) -> str:
     name, _, _ = ITEMS[key]
-    return f"[RECOVERED] {name} — 복구 (감지 {since}, 복구 {now}, {duration_text(since, now)})"
+    return f"[RECOVERED] {name} — 복구 (감지 {local(since)}, 복구 {local(now)}, {duration_text(since, now)})"
 
 
 def duration_text(since: str, now: str) -> str:
@@ -97,9 +100,21 @@ def duration_text(since: str, now: str) -> str:
 
 
 def stamp(moment: datetime) -> str:
-    """UTC · 초 단위. monimo-alert 의 발화 시각과 같은 꼴 (2026-10-16T08:22:00Z)"""
+    """저장하는 시각. UTC · 초 단위 (2026-10-16T08:22:00Z)"""
     return moment.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
 def parse(text: str) -> datetime:
     return datetime.strptime(text, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
+
+
+def local(text: str) -> str:
+    """ISO 시각을 Slack 에 보일 한국 시각으로. API server 의 Instant 는 나노초까지 올 수 있어 초 아래는 버린다.
+    못 읽는 글자는 그대로 둔다 : 시각 꼴 하나 때문에 경보가 안 나가면 안 된다"""
+    try:
+        moment = datetime.fromisoformat(text)
+    except (TypeError, ValueError):
+        return str(text)
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=timezone.utc)
+    return moment.astimezone(KST).strftime("%Y-%m-%d %H:%M:%S KST")

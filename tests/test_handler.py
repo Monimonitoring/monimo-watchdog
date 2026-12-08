@@ -85,8 +85,8 @@ def test_카나리가_끊기면_PROBLEM_한_줄_심각도와_뜻과_감지_시�
 
     assert result == {"result": "STALE", "self_check": "OK", "sent": 1}
     assert texts(slack) == [
-        "[PROBLEM][CRITICAL] 카나리 끊김 — 마지막 신호 2026-10-01T00:00:00Z, 900초 전 (기준 180초)"
-        " · 수집 길(shop → Collector → Kafka → Ingester → ClickHouse) 어딘가 멈춤 (감지 2026-10-29T12:33:00Z)"
+        "[PROBLEM][CRITICAL] 카나리 끊김 — 마지막 신호 2026-10-01 09:00:00 KST, 900초 전 (기준 180초)"
+        " · 수집 길(shop → Collector → Kafka → Ingester → ClickHouse) 어딘가 멈춤 (감지 2026-10-29 21:33:00 KST)"
     ]
 
 
@@ -107,7 +107,7 @@ def test_풀리면_RECOVERED_한_줄에_걸린_시간이_있다():
     result = cycle(store, slack, freshness=FRESH, at=minutes(8))
 
     assert result == {"result": "FRESH", "self_check": "OK", "sent": 1}
-    assert texts(slack)[1] == "[RECOVERED] 카나리 끊김 — 복구 (감지 2026-10-29T12:33:00Z, 복구 2026-10-29T12:41:00Z, 8분)"
+    assert texts(slack)[1] == "[RECOVERED] 카나리 끊김 — 복구 (감지 2026-10-29 21:33:00 KST, 복구 2026-10-29 21:41:00 KST, 8분)"
     # 복구 뒤에는 기억에서 지워져 다음 주기는 조용하다
     assert cycle(store, slack, at=minutes(9))["sent"] == 0
 
@@ -136,6 +136,18 @@ def test_카나리가_한_건도_없어도_STALE_이고_문구에_None_이_없�
     assert "마지막 신호 없음 (기준 180초)" in texts(slack)[0]
 
 
+def test_Slack_시각은_한국_시각_초까지이고_저장하는_시각은_UTC_그대로다():
+    store, slack = MemoryStateStore(), Spy()
+    # API server 의 Instant 는 나노초까지 온다. 자정 넘김도 한국 날짜로
+    nanos = dict(STALE, last_signal_at="2026-10-01T23:59:59.987654321Z")
+
+    cycle(store, slack, freshness=nanos)
+
+    assert "마지막 신호 2026-10-02 08:59:59 KST, 900초 전" in texts(slack)[0]
+    assert store.state["active"]["canary"]["since"] == "2026-10-29T12:33:00Z"
+    assert store.state["updated_at"] == "2026-10-29T12:33:00Z"
+
+
 def test_주문이_실패하면_조회를_건너뛰고_PROBLEM_이_가고_핑은_나간다():
     slack, heartbeat, freshness = Spy(), Spy(), Spy(STALE)
 
@@ -157,7 +169,7 @@ def test_신선도_조회가_터지면_카나리_상태는_모르는_것으로_�
     assert result["result"] == "FRESHNESS_UNREACHABLE"
     assert texts(slack)[1] == (
         "[PROBLEM][CRITICAL] API server 신선도 조회 실패 — 조회 실패 (TimeoutError)"
-        " · 파이프라인이 아니라 API server 쪽일 수 있음 (감지 2026-10-29T12:34:00Z)"
+        " · 파이프라인이 아니라 API server 쪽일 수 있음 (감지 2026-10-29 21:34:00 KST)"
     )
     assert "canary" in store.state["active"]  # 끊김은 아직 열려 있다
 
@@ -173,7 +185,7 @@ def test_PG_만_멈추면_그_한_줄만_간다():
 
     assert result == {"result": "FRESH", "self_check": "PROBLEM", "sent": 1}
     assert texts(slack) == [
-        "[PROBLEM][CRITICAL] PostgreSQL 응답 없음 — 5003ms, timeout · 경보 판정 · 설정 · 발송 전부 멈춤 (감지 2026-10-29T12:33:00Z)"
+        "[PROBLEM][CRITICAL] PostgreSQL 응답 없음 — 5003ms, timeout · 경보 판정 · 설정 · 발송 전부 멈춤 (감지 2026-10-29 21:33:00 KST)"
     ]
 
 
@@ -202,7 +214,7 @@ def test_Notifier_큐_읽기가_멈추면_경보가_안_나간다는_뜻이_붙�
     cycle(MemoryStateStore(), slack, self_check=stuck)
 
     assert texts(slack) == [
-        "[PROBLEM][CRITICAL] Notifier 큐 읽기 멈춤 — 412초째 (기준 180초) · 경보가 Slack 으로 안 나감 (감지 2026-10-29T12:33:00Z)"
+        "[PROBLEM][CRITICAL] Notifier 큐 읽기 멈춤 — 412초째 (기준 180초) · 경보가 Slack 으로 안 나감 (감지 2026-10-29 21:33:00 KST)"
     ]
 
 
@@ -246,8 +258,8 @@ def test_자기_점검_조회가_터지면_그것만_알리고_항목_상태는_
     # 조회가 돌아오고 PG 도 멀쩡하면 둘 다 복구
     result = cycle(store, slack, at=minutes(5))
     assert result["sent"] == 2
-    assert "[RECOVERED] API server 자기 점검 조회 실패 — 복구 (감지 2026-10-29T12:34:00Z, 복구 2026-10-29T12:38:00Z, 4분)" in texts(slack)[2]
-    assert "[RECOVERED] PostgreSQL 응답 없음 — 복구 (감지 2026-10-29T12:33:00Z, 복구 2026-10-29T12:38:00Z, 5분)" in texts(slack)[2]
+    assert "[RECOVERED] API server 자기 점검 조회 실패 — 복구 (감지 2026-10-29 21:34:00 KST, 복구 2026-10-29 21:38:00 KST, 4분)" in texts(slack)[2]
+    assert "[RECOVERED] PostgreSQL 응답 없음 — 복구 (감지 2026-10-29 21:33:00 KST, 복구 2026-10-29 21:38:00 KST, 5분)" in texts(slack)[2]
 
 
 # ── 기억이 없을 때
