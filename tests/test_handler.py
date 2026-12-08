@@ -281,7 +281,12 @@ def test_자기_점검_조회가_터지면_그것만_알리고_항목_상태는_
     result = cycle(store, slack, self_check=Spy(error=TimeoutError()), at=minutes(1))
 
     assert result["self_check"] == "UNREACHABLE"
-    assert texts(slack)[1].startswith("[monimo-watchdog][PROBLEM][CRITICAL] API server 자기 점검 조회 실패 — 응답 없음 (TimeoutError) · API server 가 죽었거나")
+    # 그 주기에 못 본 항목을 같이 적는다 : 조용한 것이 "정상" 이 아니라 "모름" 이다
+    assert texts(slack)[1] == (
+        "[monimo-watchdog][PROBLEM][CRITICAL] API server 자기 점검 조회 실패 — 응답 없음 (TimeoutError)"
+        " · API server 가 죽었거나 내부 문이 막힘 · 그동안 PostgreSQL · Detector · Collector · Notifier · 발송 큐 · Ingester 는 확인 못 함"
+        " (감지 2026-10-29 21:34:00 KST)"
+    )
     assert "postgres" in store.state["active"]  # PG 문제는 복구로 안 친다 : 이번 주기엔 알 수 없었다
 
     # 조회가 돌아오고 PG 도 멀쩡하면 둘 다 복구

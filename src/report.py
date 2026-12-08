@@ -33,6 +33,8 @@ EXCEPTION_WORDS = ((TimeoutError, "응답 없음"), (ConnectionError, "접속 �
 
 # 자기 점검 조회가 터지면 상태를 알 수 없는 항목
 SELF_CHECK_ITEMS = ("postgres", *AGE_ITEMS, "outbox", "ingester")
+# 자기 점검 조회 실패 줄에 "그동안 확인 못 함" 으로 적는 이름
+SUBJECTS = {"postgres": "PostgreSQL", "detector": "Detector", "collector": "Collector", "notifier": "Notifier", "outbox": "발송 큐", "ingester": "Ingester"}
 
 
 def stale_detail(freshness: dict) -> str:
@@ -137,6 +139,8 @@ def _seconds(value) -> str:
 
 def problem_line(key: str, detail: str, since: str) -> str:
     name, severity, meaning = ITEMS[key]
+    if key == "self_check":
+        meaning += f" · 그동안 {' · '.join(SUBJECTS[item] for item in SELF_CHECK_ITEMS)} 는 확인 못 함"
     return f"{HEADER}[PROBLEM][{severity}] {name} — {detail} · {meaning} (감지 {local(since)})"
 
 
