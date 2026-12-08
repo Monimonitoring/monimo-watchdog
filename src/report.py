@@ -1,6 +1,7 @@
 """판정 결과를 항목(finding)으로 모으고 Slack 문구를 만든다. 항목마다 심각도와 "그래서 무엇이 안 되는가" 를 붙인다 (#26)."""
 
 from datetime import datetime, timedelta, timezone
+from urllib.error import URLError
 
 # Slack 에 보이는 시각만 한국 시각. 저장 · 걸린 시간 계산은 UTC 그대로다 (이미 저장된 상태를 같은 꼴로 읽어야 한다)
 KST = timezone(timedelta(hours=9), "KST")
@@ -26,6 +27,9 @@ ITEMS = {
 
 # 자기 점검 응답에서 "마지막 성공 뒤 몇 초" 게이지로 오는 항목
 AGE_ITEMS = ("detector", "collector", "notifier")
+# Watchdog 의 호출이 터진 예외 중 이름만으로 뜻이 분명한 것. 나머지는 이름 그대로 둔다
+EXCEPTION_WORDS = ((TimeoutError, "응답 없음"), (ConnectionError, "접속 못 함"))
+
 # 자기 점검 조회가 터지면 상태를 알 수 없는 항목
 SELF_CHECK_ITEMS = ("postgres", *AGE_ITEMS, "outbox")
 
@@ -39,7 +43,14 @@ def stale_detail(freshness: dict) -> str:
 
 
 def failure_detail(what: str, error: BaseException) -> str:
-    return f"{what} ({type(error).__name__})"
+    # urlopen 은 접속 실패 · 접속 시간 초과를 URLError 로 한 겹 싸서 던진다. 벗기지 않으면 늘 URLError 로만 보인다
+    if isinstance(error, URLError) and isinstance(error.reason, BaseException):
+        error = error.reason
+    name = type(error).__name__
+    for kind, word in EXCEPTION_WORDS:
+        if isinstance(error, kind):
+            return f"{word} ({name})"
+    return f"{what} ({name})"
 
 
 def self_check_problems(data: dict) -> dict:
@@ -47,7 +58,7 @@ def self_check_problems(data: dict) -> dict:
     problems = {}
     pg = data.get("postgres")
     if pg is not None and not pg.get("ok"):
-        problems["postgres"] = f"{pg.get('ms')}ms, {pg.get('error')}"
+        problems["postgres"] = _postgres_detail(pg)
     for key in AGE_ITEMS:
         if key not in data:
             continue
@@ -55,13 +66,28 @@ def self_check_problems(data: dict) -> dict:
         if item.get("ok"):
             continue
         if item.get("age_sec") is None:
-            problems[key] = f"게이지 못 읽음 ({item.get('error')})"
+            problems[key] = _unread_detail(item.get("error"))
         else:
             problems[key] = f"{round(item['age_sec'])}초째 (기준 {item.get('max_sec')}초)"
     outbox = _outbox_detail(data)
     if outbox:
         problems["outbox"] = outbox
     return problems
+
+
+def _postgres_detail(pg: dict) -> str:
+    """API server 가 SELECT 1 을 기한에 끊으면 error=timeout 과 그때까지 걸린 ms 가 온다. 기한은 응답에 없어 ms 에서 읽는다"""
+    ms, error = pg.get("ms"), pg.get("error")
+    if error == "timeout" and ms is not None:
+        return f"{int(ms // 1000)}초 안에 응답 없음 (timeout, {ms}ms)"
+    return f"{ms}ms, {error}"
+
+
+def _unread_detail(error) -> str:
+    """게이지를 못 읽었을 때. unreachable = API server 가 그 모듈의 관리 포트에 못 붙음"""
+    if error == "unreachable":
+        return "관리 포트 접속 못 함 (unreachable)"
+    return f"게이지 못 읽음 ({error})"
 
 
 def _outbox_detail(data: dict):
@@ -71,6 +97,8 @@ def _outbox_detail(data: dict):
     item = data.get("outbox") or {}
     if item.get("ok"):
         return None
+    if item.get("error") == "timeout":
+        return "발송 큐 조회 응답 없음 (timeout)"
     if item.get("error"):
         return f"발송 큐를 못 봄 ({item.get('error')})"
     failed = f"최근 실패 {item.get('failed_recent')}건"
