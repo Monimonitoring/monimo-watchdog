@@ -36,6 +36,11 @@ def minutes(n: int) -> datetime:
     return T0 + timedelta(minutes=n)
 
 
+def running() -> MemoryStateStore:
+    """이미 돌던 Watchdog : 1분 전에 카나리를 넣었다. 빈 기억으로 시작하면 첫 주기는 카나리를 판정하지 않는다 (#32)"""
+    return MemoryStateStore({"active": {}, "pending": {}, "updated_at": "2026-10-29T12:32:00Z", "canary_sent_at": "2026-10-29T12:32:00Z"})
+
+
 class Spy:
     """부른 횟수만 센다. 네트워크를 타지 않는다"""
 
@@ -85,7 +90,7 @@ def texts(slack: Spy) -> list:
 
 
 def test_카나리가_끊기면_PROBLEM_한_줄_심각도와_뜻과_감지_시각이_있다():
-    store, slack = MemoryStateStore(), Spy()
+    store, slack = running(), Spy()
 
     result = cycle(store, slack, freshness=STALE)
 
@@ -97,7 +102,7 @@ def test_카나리가_끊기면_PROBLEM_한_줄_심각도와_뜻과_감지_시�
 
 
 def test_같은_문제가_이어지면_다시_보내지_않는다():
-    store, slack = MemoryStateStore(), Spy()
+    store, slack = running(), Spy()
     cycle(store, slack, freshness=STALE, at=minutes(0))
 
     result = cycle(store, slack, freshness=STALE, at=minutes(1))
@@ -107,7 +112,7 @@ def test_같은_문제가_이어지면_다시_보내지_않는다():
 
 
 def test_풀리면_RECOVERED_한_줄에_걸린_시간이_있다():
-    store, slack = MemoryStateStore(), Spy()
+    store, slack = running(), Spy()
     cycle(store, slack, freshness=STALE, at=minutes(0))
 
     result = cycle(store, slack, freshness=FRESH, at=minutes(8))
@@ -119,7 +124,7 @@ def test_풀리면_RECOVERED_한_줄에_걸린_시간이_있다():
 
 
 def test_전부_정상이면_처음부터_조용하다():
-    store, slack = MemoryStateStore(), Spy()
+    store, slack = running(), Spy()
 
     result = cycle(store, slack)
 
@@ -132,7 +137,7 @@ def test_전부_정상이면_처음부터_조용하다():
 
 
 def test_Lambda_밖에서_돌면_머리말_뒤에_TEST_가_붙는다():
-    store, slack = MemoryStateStore(), Spy()
+    store, slack = running(), Spy()
     local = CONFIG._replace(deployed=False)
 
     cycle(store, slack, freshness=STALE, at=minutes(0), config=local)
@@ -164,7 +169,7 @@ def test_핑은_Lambda_에서만_운영_주소로_로컬은_테스트_주소로_
     )
     for config, expected in cases:
         heartbeat = Spy()
-        cycle(MemoryStateStore(), Spy(), ping=heartbeat, config=config)
+        cycle(running(), Spy(), ping=heartbeat, config=config)
         assert heartbeat.calls == expected, config
 
 
@@ -175,7 +180,7 @@ def test_카나리가_한_건도_없어도_STALE_이고_문구에_None_이_없�
     slack = Spy()
     none = {"last_signal_at": None, "age_sec": None, "threshold_sec": 180, "fresh": False}
 
-    result = cycle(MemoryStateStore(), slack, freshness=none)
+    result = cycle(running(), slack, freshness=none)
 
     assert result["result"] == "STALE"
     assert "None" not in texts(slack)[0]
@@ -183,7 +188,7 @@ def test_카나리가_한_건도_없어도_STALE_이고_문구에_None_이_없�
 
 
 def test_Slack_시각은_한국_시각_초까지이고_저장하는_시각은_UTC_그대로다():
-    store, slack = MemoryStateStore(), Spy()
+    store, slack = running(), Spy()
     # API server 의 Instant 는 나노초까지 온다. 자정 넘김도 한국 날짜로
     nanos = dict(STALE, last_signal_at="2026-10-01T23:59:59.987654321Z")
 
@@ -195,7 +200,7 @@ def test_Slack_시각은_한국_시각_초까지이고_저장하는_시각은_UT
 
 
 def test_주문이_실패하면_조회를_건너뛰고_두_주기째에_PROBLEM_이_가고_핑은_나간다():
-    store, slack, heartbeat, freshness = MemoryStateStore(), Spy(), Spy(), Spy(STALE)
+    store, slack, heartbeat, freshness = running(), Spy(), Spy(), Spy(STALE)
     failing = Spy(error=ConnectionError())
 
     result = cycle(store, slack, order=failing, freshness=freshness, ping=heartbeat, at=minutes(0))
@@ -213,7 +218,7 @@ def test_주문이_실패하면_조회를_건너뛰고_두_주기째에_PROBLEM_
 
 
 def test_신선도_조회가_터지면_카나리_상태는_모르는_것으로_두고_복구로_치지_않는다():
-    store, slack = MemoryStateStore(), Spy()
+    store, slack = running(), Spy()
     cycle(store, slack, freshness=STALE, at=minutes(0))
 
     result = cycle(store, slack, freshness=Spy(error=TimeoutError()), at=minutes(1))
@@ -234,7 +239,7 @@ def test_PG_만_멈추면_그_한_줄만_간다():
     slack = Spy()
     pg_down = dict(ALL_OK, postgres={"ok": False, "ms": 5003, "error": "timeout"})
 
-    result = cycle(MemoryStateStore(), slack, self_check=pg_down)
+    result = cycle(running(), slack, self_check=pg_down)
 
     assert result == {"result": "FRESH", "self_check": "PROBLEM", "sent": 1}
     assert texts(slack) == [
@@ -250,7 +255,7 @@ def test_여러_항목이_한_번에_멈추면_한_메시지에_줄마다_심각
         "collector": {"ok": False, "age_sec": 300.0, "max_sec": 180, "error": None},
     }
 
-    cycle(MemoryStateStore(), slack, self_check=all_bad)
+    cycle(running(), slack, self_check=all_bad)
 
     assert len(slack.calls) == 1
     lines = texts(slack)[0].split("\n")
@@ -265,7 +270,7 @@ def test_Notifier_큐_읽기가_멈추면_경보가_안_나간다는_뜻이_붙�
     slack = Spy()
     stuck = dict(ALL_OK, notifier={"ok": False, "age_sec": 412.0, "max_sec": 180, "error": None})
 
-    cycle(MemoryStateStore(), slack, self_check=stuck)
+    cycle(running(), slack, self_check=stuck)
 
     assert texts(slack) == [
         "[monimo-watchdog][PROBLEM][CRITICAL] Notifier 큐 읽기 멈춤 — 412초째 (기준 180초) · 경보가 Slack 으로 안 나감 (감지 2026-10-29 21:33:00 KST)"
@@ -278,9 +283,9 @@ def test_발송_큐가_쌓이면_적체_한_줄_실패만_있으면_실패_수�
     failed_only = dict(ALL_OK, outbox={"ok": False, "oldest_pending_sec": None, "failed_recent": 1, "max_sec": 180, "error": None})
     unreadable = dict(ALL_OK, outbox={"ok": False, "oldest_pending_sec": None, "failed_recent": 0, "max_sec": 180, "error": "timeout"})
 
-    cycle(MemoryStateStore(), slack, self_check=backlog)
-    cycle(MemoryStateStore(), slack, self_check=failed_only)
-    cycle(MemoryStateStore(), slack, self_check=unreadable)
+    cycle(running(), slack, self_check=backlog)
+    cycle(running(), slack, self_check=failed_only)
+    cycle(running(), slack, self_check=unreadable)
 
     assert "[monimo-watchdog][PROBLEM][CRITICAL] 발송 적체 — 미발송 가장 오래된 것 301초째 (기준 180초), 최근 실패 2건 · 경보가 Slack 으로 안 나감" in texts(slack)[0]
     assert "발송 적체 — 최근 실패 1건 (재시도 한도 도달)" in texts(slack)[1]
@@ -295,7 +300,7 @@ def test_응답에_notifier_outbox_ingester_가_없으면_옛_API_server_로_보
     ingester_null = dict(ALL_OK, ingester=None)
 
     for old in (before_267, before_290, ingester_null):
-        result = cycle(MemoryStateStore(), slack, self_check=old)
+        result = cycle(running(), slack, self_check=old)
         assert result == {"result": "FRESH", "self_check": "OK", "sent": 0}
     assert slack.calls == []
 
@@ -310,12 +315,12 @@ def test_Ingester_는_error_로_나눠_접속_못_함_랙_못_잼_밀림을_응�
     stale = ingester(refresh_age_sec=95.3, refresh_max_sec=45, error="stale")
     behind = ingester(age_sec=124.6, max_sec=90, topic="raw.logs", lag_records=1834.0)
 
-    store = MemoryStateStore()
+    store = running()
     cycle(store, slack, self_check=unreachable, at=minutes(0))
     cycle(store, slack, self_check=unreachable, at=minutes(1))
     # 랙을 못 잼 · 밀림은 이미 오래 이어진 것만 오므로 첫 주기에 바로 간다
     for data in (stale, behind):
-        cycle(MemoryStateStore(), slack, self_check=data)
+        cycle(running(), slack, self_check=data)
 
     meaning = " · 새 신호가 ClickHouse 에 늦게 들어감 · 화면 · 경보가 늦음 (감지 2026-10-29 21:33:00 KST)"
     assert texts(slack) == [
@@ -326,7 +331,7 @@ def test_Ingester_는_error_로_나눠_접속_못_함_랙_못_잼_밀림을_응�
 
 
 def test_자기_점검_조회가_터지면_그것만_알리고_항목_상태는_그대로_둔다():
-    store, slack = MemoryStateStore(), Spy()
+    store, slack = running(), Spy()
     pg_down = dict(ALL_OK, postgres={"ok": False, "ms": 5003, "error": "timeout"})
     cycle(store, slack, self_check=pg_down, at=minutes(0))
 
@@ -361,7 +366,7 @@ def test_에러_단어는_한글과_영어를_같이_모르는_이름은_영어_
 
     slack = Spy()
     pg_error = dict(ALL_OK, postgres={"ok": False, "ms": 12, "error": "CannotGetJdbcConnectionException"})
-    cycle(MemoryStateStore(), slack, self_check=pg_error)
+    cycle(running(), slack, self_check=pg_error)
     assert "PostgreSQL 응답 없음 — 12ms, CannotGetJdbcConnectionException ·" in texts(slack)[0]
 
 
@@ -373,7 +378,7 @@ def unreachable(key: str) -> dict:
 
 
 def test_API_server_배포처럼_한_주기만_실패하면_대기로_두었다가_조용히_지운다():
-    store, slack = MemoryStateStore(), Spy()
+    store, slack = running(), Spy()
     down = Spy(error=ConnectionRefusedError())
 
     first = cycle(store, slack, freshness=down, self_check=down, at=minutes(0))
@@ -387,11 +392,11 @@ def test_API_server_배포처럼_한_주기만_실패하면_대기로_두었다�
 
     assert second["sent"] == 0
     assert slack.calls == []  # [RECOVERED] 도 없다
-    assert store.state == {"active": {}, "pending": {}, "updated_at": "2026-10-29T12:34:00Z"}
+    assert store.state == {"active": {}, "pending": {}, "updated_at": "2026-10-29T12:34:00Z", "canary_sent_at": "2026-10-29T12:34:00Z"}
 
 
 def test_관리_포트_접속_실패가_두_주기_이어지면_처음_본_시각으로_PROBLEM_이_간다():
-    store, slack = MemoryStateStore(), Spy()
+    store, slack = running(), Spy()
 
     cycle(store, slack, self_check=unreachable("detector"), at=minutes(0))
     assert slack.calls == []
@@ -406,7 +411,7 @@ def test_관리_포트_접속_실패가_두_주기_이어지면_처음_본_시�
 
 
 def test_못_본_주기를_건너뛴_두_번은_연속이_아니라_대기를_새로_시작한다():
-    store, slack = MemoryStateStore(), Spy()
+    store, slack = running(), Spy()
     api_down = Spy(error=TimeoutError())
 
     cycle(store, slack, freshness=api_down, at=minutes(0))
@@ -426,8 +431,8 @@ def test_대기_규칙_밖은_첫_주기에_바로_간다():
     outbox = dict(ALL_OK, outbox={"ok": False, "oldest_pending_sec": None, "failed_recent": 0, "max_sec": 180, "error": "timeout"})
 
     for data in (over, pg, outbox):
-        assert cycle(MemoryStateStore(), slack, self_check=data)["sent"] == 1
-    assert cycle(MemoryStateStore(), slack, freshness=STALE)["sent"] == 1
+        assert cycle(running(), slack, self_check=data)["sent"] == 1
+    assert cycle(running(), slack, freshness=STALE)["sent"] == 1
 
 
 def test_대기가_없던_옛_저장_모양도_그대로_읽힌다():
@@ -448,7 +453,7 @@ def test_대기가_없던_옛_저장_모양도_그대로_읽힌다():
 
 
 def test_PROBLEM_전송이_실패하면_다음_주기에_처음_본_시각으로_다시_보낸다():
-    store, down, up = MemoryStateStore(), Spy(error=ConnectionError()), Spy()
+    store, down, up = running(), Spy(error=ConnectionError()), Spy()
 
     failed = cycle(store, down, freshness=STALE, at=minutes(0))
     cycle(store, up, freshness=STALE, at=minutes(1))
@@ -461,7 +466,7 @@ def test_PROBLEM_전송이_실패하면_다음_주기에_처음_본_시각으로
 
 
 def test_RECOVERED_전송이_실패하면_열린_채로_두고_다음_주기에_다시_보낸다():
-    store, up, down = MemoryStateStore(), Spy(), Spy(error=ConnectionError())
+    store, up, down = running(), Spy(), Spy(error=ConnectionError())
     cycle(store, up, freshness=STALE, at=minutes(0))
 
     cycle(store, down, at=minutes(1))
@@ -469,6 +474,26 @@ def test_RECOVERED_전송이_실패하면_열린_채로_두고_다음_주기에_
 
     cycle(store, up, at=minutes(2))
     assert texts(up)[1] == "[monimo-watchdog][RECOVERED] 카나리 끊김 — 복구 (감지 2026-10-29 21:33:00 KST, 복구 2026-10-29 21:35:00 KST, 2분)"
+
+
+# ── 카나리를 넣지 않은 동안의 끊김은 판정하지 않는다 (#32)
+
+
+def test_직전_카나리가_기준보다_오래전이거나_없으면_그_주기는_판정하지_않고_다음_주기에_본다():
+    paused = {"active": {}, "pending": {}, "updated_at": "2026-10-29T12:20:00Z", "canary_sent_at": "2026-10-29T12:20:00Z"}
+    # 13분 쉬었다 돌아옴 · 처음 켬. 카나리를 안 넣었으니 오래된 것이 당연하다
+    for state in (paused, None):
+        store, slack = MemoryStateStore(state), Spy()
+
+        first = cycle(store, slack, freshness=STALE, at=minutes(0))
+        second = cycle(store, slack, freshness=STALE, at=minutes(1))
+
+        assert first == {"result": "UNJUDGED", "self_check": "OK", "sent": 0}
+        # 첫 주기에 넣은 카나리가 다음 주기에도 안 보이면 진짜 끊김이다
+        assert second["result"] == "STALE"
+        assert len(texts(slack)) == 1
+        assert texts(slack)[0].startswith("[monimo-watchdog][PROBLEM][CRITICAL] 카나리 끊김 — ")
+        assert texts(slack)[0].endswith("(감지 2026-10-29 21:34:00 KST)")
 
 
 # ── 기억이 없을 때

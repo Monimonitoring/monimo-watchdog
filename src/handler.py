@@ -62,8 +62,11 @@ def run(
     한 번 접속에 실패한 것은 두 주기 이어져야 [PROBLEM] 이다. Slack 전송이 실패하면 그 줄은 보낸 것으로 기억하지 않는다 (#31)"""
     moment = report.stamp(now or datetime.now(timezone.utc))
     try:
-        result, problems, flaky, unknown = _observe(config, send_order, fetch_freshness, fetch_self_check)
-        lines, unsent = _reconcile(store, problems, flaky, unknown, moment, report.header(config.deployed))
+        previous, remembered = _load(store)
+        last_sent = (previous or {}).get("canary_sent_at")
+        result, problems, flaky, unknown, sent_at = _observe(config, send_order, fetch_freshness, fetch_self_check, moment, last_sent, remembered)
+        memory = (previous, remembered, sent_at or last_sent)
+        lines, unsent = _reconcile(store, memory, problems, flaky, unknown, moment, report.header(config.deployed))
         delivered = bool(lines) and _quietly("Slack", post_slack, config.slack_webhook, "\n".join(lines))
         if lines and not delivered and unsent is not None:
             # 보낸 것으로 기억하면 그 [PROBLEM] 은 다시 안 가고 나중에 [RECOVERED] 만 간다
@@ -80,17 +83,18 @@ def run(
             log.info("Lambda 밖이고 TEST_PING_URL 이 없어 핑하지 않는다")
 
 
-def _observe(config, send_order, fetch_freshness, fetch_self_check):
+def _observe(config, send_order, fetch_freshness, fetch_self_check, now, last_sent, remembered):
     """이번 주기에 본 것. problems = 문제인 항목(key → 상세), flaky = 그중 한 번 접속에 실패한 것(두 주기 규칙),
-    unknown = 이번 주기에 알 수 없었던 항목(지난 상태를 그대로 둔다)"""
+    unknown = 이번 주기에 알 수 없었던 항목(지난 상태를 그대로 둔다), sent_at = 이번에 카나리를 넣은 시각(못 넣었으면 None)"""
     problems, flaky, unknown = {}, set(), set()
-    result = {"result": _canary(config, send_order, fetch_freshness, problems, flaky, unknown)}
+    canary_result, sent_at = _canary(config, send_order, fetch_freshness, problems, flaky, unknown, now, last_sent, remembered)
+    result = {"result": canary_result}
     # 카나리가 어떻게 끝났든 자기 점검은 따로 본다. 둘은 서로 다른 것을 잡는다 (파이프라인 vs PG · Detector · Collector · Notifier)
     result["self_check"] = _self_check(config, fetch_self_check, problems, flaky, unknown)
-    return result, problems, flaky, unknown
+    return result, problems, flaky, unknown, sent_at
 
 
-def _canary(config, send_order, fetch_freshness, problems, flaky, unknown) -> str:
+def _canary(config, send_order, fetch_freshness, problems, flaky, unknown, now, last_sent, remembered):
     try:
         traceparent = send_order(config.shop_order_url)
     except Exception as e:
@@ -99,7 +103,7 @@ def _canary(config, send_order, fetch_freshness, problems, flaky, unknown) -> st
         problems["order"] = report.failure_detail("주문 호출 실패", e)
         flaky.add("order")
         unknown.update({"canary", "freshness"})
-        return "ORDER_FAILED"
+        return "ORDER_FAILED", None
 
     log.info("카나리 주문 전송 traceparent=%s", traceparent)
 
@@ -110,14 +114,30 @@ def _canary(config, send_order, fetch_freshness, problems, flaky, unknown) -> st
         problems["freshness"] = report.failure_detail("조회 실패", e)
         flaky.add("freshness")
         unknown.add("canary")
-        return "FRESHNESS_UNREACHABLE"
+        return "FRESHNESS_UNREACHABLE", now
 
     if freshness.get("fresh"):
         log.info("카나리 정상 age_sec=%s", freshness.get("age_sec"))
-        return "FRESH"
+        return "FRESH", now
+
+    # 조회는 직전 주기에 넣은 카나리를 본다. 그 사이 Watchdog 이 카나리를 안 넣었다면(쉬었다 돌아옴 · 처음 켬) 오래된 것이 당연해 끊김으로 못 친다.
+    # 기억이 없으면 넣었는지 알 수 없으니 지금처럼 알린다 : 조용해지는 쪽으로 실패하지 않게
+    if remembered and not _sent_within(last_sent, now, freshness.get("threshold_sec")):
+        log.info("직전 카나리(%s)가 기준 %s초 안에 없어 이번 주기는 카나리를 판정하지 않는다", last_sent, freshness.get("threshold_sec"))
+        unknown.add("canary")
+        return "UNJUDGED", now
 
     problems["canary"] = report.stale_detail(freshness)
-    return "STALE"
+    return "STALE", now
+
+
+def _sent_within(last_sent, now: str, threshold_sec) -> bool:
+    """직전에 넣은 카나리가 기준(API server 가 준 threshold_sec) 안인가. 기준이 응답에 없으면 지금처럼 판정한다"""
+    if threshold_sec is None:
+        return True
+    if not last_sent:
+        return False
+    return (report.parse(now) - report.parse(last_sent)).total_seconds() <= threshold_sec
 
 
 def _self_check(config, fetch_self_check, problems, flaky, unknown) -> str:
@@ -139,11 +159,11 @@ def _self_check(config, fetch_self_check, problems, flaky, unknown) -> str:
     return "PROBLEM" if found else "OK"
 
 
-def _reconcile(store, problems: dict, flaky: set, unknown: set, now: str, header: str):
+def _reconcile(store, memory, problems: dict, flaky: set, unknown: set, now: str, header: str):
     """지난 주기와 비교해 바뀐 항목의 줄과, Slack 이 실패하면 저장할 상태(연 것은 처음 본 시각의 대기로, 닫은 것은 열린 채로)를 돌려준다.
     기억이 없으면(첫 주기 · 저장소 못 읽음 · 저장소 없음) 현재 문제를 전부 새로 알린다 — 조용해지는 쪽으로 실패하지 않게. flaky 는 처음 보면 대기로만
     기억하고, 다음 주기도 문제면 처음 본 시각으로 [PROBLEM], 정상이면 [RECOVERED] 없이 지운다 : 배포 · 재시작의 몇 초 공백에 우연히 물어 울리지 않게"""
-    previous, remembered = _load(store)
+    previous, remembered, canary_sent_at = memory
     was_active = (previous or {}).get("active") or {}
     # #26 이 저장한 상태에는 pending 칸이 없다
     was_pending = (previous or {}).get("pending") or {}
@@ -173,7 +193,7 @@ def _reconcile(store, problems: dict, flaky: set, unknown: set, now: str, header
     if pending:
         log.info("대기 %s", ",".join(pending))
     # 대기를 써 두지 못하면 다음 주기에 두 번째를 알아볼 수 없어 영영 조용해진다. 그때는 대기 없이 바로 보낸다
-    saved = _save(store, {"active": active, "pending": pending, "updated_at": now})
+    saved = _save(store, {"active": active, "pending": pending, "updated_at": now, "canary_sent_at": canary_sent_at})
     lines = [line for _, line, waiting in opened if not waiting or not saved] + [line for _, line in closed]
     if not saved:
         return lines, None
@@ -181,7 +201,7 @@ def _reconcile(store, problems: dict, flaky: set, unknown: set, now: str, header
     unsent_active = {key: entry for key, entry in active.items() if key not in sent_open}
     unsent_active.update({key: was_active[key] for key, _ in closed})
     unsent_pending = dict(pending, **{key: active[key] for key in sent_open})
-    return lines, {"active": unsent_active, "pending": unsent_pending, "updated_at": now}
+    return lines, {"active": unsent_active, "pending": unsent_pending, "updated_at": now, "canary_sent_at": canary_sent_at}
 
 
 def _load(store):

@@ -24,7 +24,7 @@ Watchdog: 우리 스택 바깥에서 카나리 데이터로 파이프라인이 �
 
 1. `traceparent`(`00-<32hex>-<16hex>-01`) + `tracestate: monimon=canary` 를 붙여 쇼핑몰 주문 API 에 가짜 주문 1건
 2. 바로 `GET /api/v1/internal/canary/freshness?service_name=shop-order` (`X-Internal-Token`)
-3. `fresh` 가 false 면 「카나리 끊김」
+3. `fresh` 가 false 면 「카나리 끊김」. 단 직전 주기에 Watchdog 이 카나리를 넣었을 때만 : 쉬었다 돌아오거나 처음 켠 주기는 카나리가 오래된 것이 당연해 판정하지 않고 다음 주기에 본다 (#32)
 4. `GET /api/v1/internal/self-check` (`X-Internal-Token`, backend #226 · #267 · #290) — PG 두드림 · Detector · Collector · Notifier 낡음 게이지 · 발송 큐 적체 · Ingester 컨슈머 랙. `ok` 가 false 인 항목마다 문제 하나
 5. 지난 주기 결과(DynamoDB, 로컬은 파일)와 비교해 **바뀐 항목만** 전용 Slack 웹훅으로. 문제가 생기면 `[monimo-watchdog][PROBLEM][심각도] 이름 — 값 · 뜻 (감지 시각)` 한 번, 풀리면 `[monimo-watchdog][RECOVERED] 이름 — 복구 (감지, 복구, 걸린 시간)` 한 번. 같은 상태가 이어지는 동안은 조용하다 (#26). 한 번 접속에 실패한 것은 두 주기 이어져야 보낸다 (#28, 아래)
 6. 무엇으로 끝났든 Healthchecks.io 핑 (로컬은 `TEST_PING_URL` 로, #29)

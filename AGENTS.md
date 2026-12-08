@@ -76,6 +76,7 @@ CI 는 **test**(pytest) 와 **terraform**(`fmt -check` · `init -backend=false` 
 - **`#29`** 로컬 실행은 운영 신호와 구분한다 — Lambda 밖(`AWS_LAMBDA_FUNCTION_NAME` 없음)이면 Slack 머리말 뒤에 `[TEST]`, 핑은 `PING_URL` 대신 `TEST_PING_URL`(Healthchecks 테스트용 체크 `monimo-watchdog-test`, 비면 안 보냄). 설정값으로 가르지 않는다 : 빠뜨리면 로컬 글이 운영 경보처럼, 또는 운영 경보가 테스트처럼 보인다. 계기는 `#28` 을 실제 `#watchdog-alert` 로 확인하려다 로컬 글이 운영 경보와 똑같이 생긴 것 · 로컬 `.env` 의 운영 핑 주소가 Dead Man's Switch 를 속일 수 있는 것.
 - **`#33`** `scripts/run-local.sh` — 로컬에는 1분마다 깨워 줄 것이 없어 `.env` 를 읽고 Lambda 와 같은 진입(`run(Config.from_env(), store=state.from_env())`)으로 한 주기씩 부른다. 간격은 직전 주기 시작에서 60초(길면 남은 시간만 쉰다), `--once` 는 한 번. Ctrl+C 로 멈출 때 `TEST_PING_URL` 을 쓰고 있었으면 테스트 체크를 Pause 하라고 안내한다(안 하면 몇 분 뒤 DOWN). Docker · compose 에는 넣지 않았다 : 운영은 zip 이고 Watchdog 은 스택 바깥에 둔다(ADR `#01` · `#13`)
 - **`#31`** Slack 전송이 실패하면 그 줄을 보낸 것으로 기억하지 않는다 — 전에는 기억을 먼저 저장해, 웹훅이 한 번 실패하면 그 `[PROBLEM]` 은 다시 안 가고 나중에 `[RECOVERED]` 만 갔다(`#28` 실제 채널 확인 때 드러남). 이제 보낸 뒤 실패하면 이번에 연 문제는 처음 본 시각의 대기로, 닫은 문제는 열린 채로 다시 저장해 다음 주기에 같은 줄을 보낸다. 그사이 풀린 문제는 알린 적이 없으니 조용히 지운다. 결과의 `sent` 는 실제로 보낸 줄 수
+- **`#32`** 직전에 넣은 카나리가 없으면 카나리 끊김을 판정하지 않는다 — 조회는 직전 주기의 카나리를 보므로, Watchdog 이 3분 넘게 못 돌다 살아나면(일정 오류 · 배포 · 처음 켬) 수집 길이 멀쩡해도 첫 주기에 「카나리 끊김」 이 갔다(`#29` 확인 때 드러남). 상태에 `canary_sent_at`(주문 성공 시각)을 두고, `fresh=false` 인데 직전 카나리가 응답의 `threshold_sec` 안에 없으면 그 주기는 알 수 없음(`UNJUDGED`)으로 둔다. 진짜 끊김이면 한 주기 늦게 간다. 기억이 없으면 지금처럼 알린다
 
 ## 6. 지금 막혀 있는 것
 
